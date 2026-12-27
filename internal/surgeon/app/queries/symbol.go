@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"go/ast"
 	"go/token"
-	"os"
+	"io/fs"
+	"iter"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/JLugagne/go-surgeon/internal/surgeon/app/loader"
@@ -85,7 +87,7 @@ func (h *SurgeonQueriesHandler) FindSymbols(ctx context.Context, query domain.Sy
 	}
 
 	walkDir := h.anchorPath(targetDir)
-	err := filepath.Walk(walkDir, func(path string, info os.FileInfo, err error) error {
+	err := filepath.WalkDir(walkDir, func(path string, d fs.DirEntry, err error) error {
 		if cerr := ctx.Err(); cerr != nil {
 			return cerr
 		}
@@ -93,10 +95,13 @@ func (h *SurgeonQueriesHandler) FindSymbols(ctx context.Context, query domain.Sy
 			if path == walkDir {
 				return err
 			}
+			if d != nil && d.IsDir() {
+				return filepath.SkipDir
+			}
 			return nil // skip errors in children
 		}
-		if info.IsDir() {
-			if info.Name() == "vendor" || (strings.HasPrefix(info.Name(), ".") && path != walkDir) {
+		if d.IsDir() {
+			if d.Name() == "vendor" || (strings.HasPrefix(d.Name(), ".") && path != walkDir) {
 				return filepath.SkipDir
 			}
 			return nil
@@ -112,52 +117,17 @@ func (h *SurgeonQueriesHandler) FindSymbols(ctx context.Context, query domain.Sy
 		if err != nil {
 			return nil
 		}
-		src, fset, f := parsed.src, parsed.fset, parsed.file
-
-		var outline []domain.OutlineEntry
-		if query.Context == "file" {
-			outline = buildFileOutline(fset, src, f)
-		}
-		if query.PackageName != "" && f.Name.Name != query.PackageName {
-			return nil
-		}
-
-		for _, decl := range f.Decls {
-			if fn, ok := decl.(*ast.FuncDecl); ok {
-				var recvName string
-				if fn.Recv != nil {
-					recvName = getRecvType(fn.Recv)
+		for res := range h.symbolsInFile(parsed.fset, parsed.src, parsed.file, path, query, nameRE) {
+			if moduleDir != "" {
+				if rel, relErr := filepath.Rel(moduleDir, res.File); relErr == nil {
+					res.File = rel
 				}
-
-				nameMatches := nameRE != nil && nameRE.MatchString(fn.Name.Name) || nameRE == nil && fn.Name.Name == query.Name
-				if nameMatches && (query.Receiver == "" || query.Receiver == recvName) {
-					results = append(results, h.extractFuncResult(fset, src, f, fn, path, recvName, outline))
-				}
-			} else if gen, ok := decl.(*ast.GenDecl); ok && gen.Tok == token.TYPE && query.Receiver == "" {
-				for _, spec := range gen.Specs {
-					tsMatches := func(n string) bool {
-						if nameRE != nil {
-							return nameRE.MatchString(n)
-						}
-						return n == query.Name
-					}
-					if typeSpec, ok := spec.(*ast.TypeSpec); ok && tsMatches(typeSpec.Name.Name) {
-						results = append(results, h.extractStructResult(fset, src, f, gen, typeSpec, path, outline))
-					}
-				}
-			} else if gen, ok := decl.(*ast.GenDecl); ok && (gen.Tok == token.VAR || gen.Tok == token.CONST) && query.Receiver == "" {
-				for _, spec := range gen.Specs {
-					vs, ok := spec.(*ast.ValueSpec)
-					if !ok {
-						continue
-					}
-					for _, id := range vs.Names {
-						vsMatches := nameRE != nil && nameRE.MatchString(id.Name) || nameRE == nil && id.Name == query.Name
-						if vsMatches {
-							results = append(results, h.extractValueResult(fset, src, f, gen, vs, id, path, outline))
-						}
-					}
-				}
+			}
+			results = append(results, res)
+			// Stop walking and parsing as soon as the requested cap is
+			// reached instead of extracting every match and truncating.
+			if query.MaxResults > 0 && len(results) >= query.MaxResults {
+				return filepath.SkipAll
 			}
 		}
 
@@ -167,18 +137,92 @@ func (h *SurgeonQueriesHandler) FindSymbols(ctx context.Context, query domain.Sy
 		return nil
 	})
 
-	if moduleDir != "" {
-		for i := range results {
-			if rel, err2 := filepath.Rel(moduleDir, results[i].File); err2 == nil {
-				results[i].File = rel
+	return results, err
+}
+
+// symbolsInFile lazily yields every declaration in f that matches query.
+// The per-file outline is built only if at least one match is yielded, and
+// callers that only need MaxResults stop the iteration early via break.
+func (h *SurgeonQueriesHandler) symbolsInFile(fset *token.FileSet, src []byte, f *ast.File, path string, query domain.SymbolQuery, nameRE *regexp.Regexp) iter.Seq[domain.SymbolResult] {
+	return func(yield func(domain.SymbolResult) bool) {
+		if query.PackageName != "" && (f.Name == nil || f.Name.Name != query.PackageName) {
+			return
+		}
+		var outline []domain.OutlineEntry
+		outlineBuilt := false
+		getOutline := func() []domain.OutlineEntry {
+			if !outlineBuilt {
+				outlineBuilt = true
+				if query.Context == "file" {
+					outline = buildFileOutline(fset, src, f)
+				}
+			}
+			return outline
+		}
+		matchesName := func(name string) bool {
+			if nameRE != nil {
+				return nameRE.MatchString(name)
+			}
+			return name == query.Name
+		}
+
+		for _, decl := range f.Decls {
+			switch d := decl.(type) {
+			case *ast.FuncDecl:
+				var recvName string
+				if d.Recv != nil {
+					recvName = getRecvType(d.Recv)
+				}
+				if matchesName(d.Name.Name) && (query.Receiver == "" || query.Receiver == recvName) {
+					if !yield(h.extractFuncResult(fset, src, f, d, path, recvName, getOutline())) {
+						return
+					}
+				}
+			case *ast.GenDecl:
+				switch {
+				case d.Tok == token.TYPE && query.Receiver == "":
+					for _, spec := range d.Specs {
+						if typeSpec, ok := spec.(*ast.TypeSpec); ok && matchesName(typeSpec.Name.Name) {
+							if !yield(h.extractStructResult(fset, src, f, d, typeSpec, path, getOutline())) {
+								return
+							}
+						}
+					}
+				case (d.Tok == token.VAR || d.Tok == token.CONST) && query.Receiver == "":
+					for _, spec := range d.Specs {
+						vs, ok := spec.(*ast.ValueSpec)
+						if !ok {
+							continue
+						}
+						for _, id := range vs.Names {
+							if matchesName(id.Name) {
+								if !yield(h.extractValueResult(fset, src, f, d, vs, id, path, getOutline())) {
+									return
+								}
+							}
+						}
+					}
+				}
 			}
 		}
 	}
+}
 
-	if query.MaxResults > 0 && len(results) > query.MaxResults {
-		results = results[:query.MaxResults]
+// numberedCode renders src with file-absolute line numbers starting at
+// startLine, streaming over lines instead of allocating a []string.
+func numberedCode(src []byte, startLine int) string {
+	var b strings.Builder
+	line := startLine
+	for part := range bytes.SplitSeq(src, []byte("\n")) {
+		if line > startLine {
+			b.WriteByte('\n')
+		}
+		b.WriteString(strconv.Itoa(line))
+		b.WriteString(": ")
+		b.Write(part)
+		line++
 	}
-	return results, err
+	return b.String()
 }
 
 func getRecvType(recv *ast.FieldList) string {
@@ -222,14 +266,6 @@ func (h *SurgeonQueriesHandler) extractFuncResult(fset *token.FileSet, src []byt
 	sigBytes := src[startPos.Offset:fset.Position(sigEnd).Offset]
 	signature := strings.TrimSpace(string(sigBytes))
 
-	codeLines := strings.Split(string(src[startPos.Offset:endPos.Offset]), "\n")
-	var buf bytes.Buffer
-	currentLine := startPos.Line
-	for _, line := range codeLines {
-		fmt.Fprintf(&buf, "%d: %s\n", currentLine, line)
-		currentLine++
-	}
-
 	return domain.SymbolResult{
 		File:        path,
 		Package:     filePackageName(f),
@@ -241,7 +277,7 @@ func (h *SurgeonQueriesHandler) extractFuncResult(fset *token.FileSet, src []byt
 		Receiver:    recv,
 		Signature:   signature,
 		Doc:         doc,
-		Code:        strings.TrimSuffix(buf.String(), "\n"),
+		Code:        numberedCode(src[startPos.Offset:endPos.Offset], startPos.Line),
 	}
 }
 
@@ -262,14 +298,6 @@ func (h *SurgeonQueriesHandler) extractStructResult(fset *token.FileSet, src []b
 	// For struct, signature is usually just the type definition.
 	// We'll treat the entire spec as signature.
 
-	codeLines := strings.Split(string(src[startPos.Offset:endPos.Offset]), "\n")
-	var buf bytes.Buffer
-	currentLine := startPos.Line
-	for _, line := range codeLines {
-		fmt.Fprintf(&buf, "%d: %s\n", currentLine, line)
-		currentLine++
-	}
-
 	return domain.SymbolResult{
 		File:        path,
 		Package:     filePackageName(f),
@@ -281,7 +309,7 @@ func (h *SurgeonQueriesHandler) extractStructResult(fset *token.FileSet, src []b
 		Receiver:    "",
 		Signature:   signature,
 		Doc:         doc,
-		Code:        strings.TrimSuffix(buf.String(), "\n"),
+		Code:        numberedCode(src[startPos.Offset:endPos.Offset], startPos.Line),
 	}
 }
 
@@ -447,14 +475,6 @@ func (h *SurgeonQueriesHandler) extractValueResult(fset *token.FileSet, src []by
 	}
 	signature := kind + " " + name.Name + typeStr
 
-	codeLines := strings.Split(string(src[startPos.Offset:endPos.Offset]), "\n")
-	var buf bytes.Buffer
-	currentLine := startPos.Line
-	for _, line := range codeLines {
-		fmt.Fprintf(&buf, "%d: %s\n", currentLine, line)
-		currentLine++
-	}
-
 	return domain.SymbolResult{
 		File:        path,
 		Package:     filePackageName(f),
@@ -466,7 +486,7 @@ func (h *SurgeonQueriesHandler) extractValueResult(fset *token.FileSet, src []by
 		Receiver:    "",
 		Signature:   signature,
 		Doc:         doc,
-		Code:        strings.TrimSuffix(buf.String(), "\n"),
+		Code:        numberedCode(src[startPos.Offset:endPos.Offset], startPos.Line),
 	}
 }
 

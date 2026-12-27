@@ -389,11 +389,10 @@ func extractFuncResult(fset *token.FileSet, src []byte, fn *ast.FuncDecl, path, 
 	sigBytes := src[startPos.Offset:fset.Position(sigEnd).Offset]
 	signature := strings.TrimSpace(string(sigBytes))
 
-	codeLines := strings.Split(string(src[startPos.Offset:endPos.Offset]), "\n")
-	var buf bytes.Buffer
+	var buf strings.Builder
 	currentLine := startPos.Line
-	for _, line := range codeLines {
-		if strings.TrimSpace(line) != "" {
+	for line := range bytes.SplitSeq(src[startPos.Offset:endPos.Offset], []byte("\n")) {
+		if len(bytes.TrimSpace(line)) != 0 {
 			fmt.Fprintf(&buf, "%d: %s\n", currentLine, line)
 		}
 		currentLine++

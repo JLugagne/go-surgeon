@@ -1,6 +1,7 @@
 package commands
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"go/ast"
@@ -1480,10 +1481,11 @@ func formatNumberedSource(src []byte, startOff, endOff, startLine int) string {
 	if startOff < 0 || endOff > len(src) || startOff >= endOff {
 		return ""
 	}
-	lines := strings.Split(string(src[startOff:endOff]), "\n")
 	var b strings.Builder
-	for i, line := range lines {
-		fmt.Fprintf(&b, " %d: %s\n", startLine+i, line)
+	line := startLine
+	for part := range bytes.SplitSeq(src[startOff:endOff], []byte("\n")) {
+		fmt.Fprintf(&b, " %d: %s\n", line, part)
+		line++
 	}
 	return strings.TrimRight(b.String(), "\n")
 }

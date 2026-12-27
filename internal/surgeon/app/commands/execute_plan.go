@@ -740,9 +740,8 @@ type nodeOffsets struct {
 }
 
 func formatDocComment(text string) string {
-	lines := strings.Split(text, "\n")
 	var b strings.Builder
-	for _, line := range lines {
+	for line := range strings.SplitSeq(text, "\n") {
 		if line == "" {
 			b.WriteString("//\n")
 		} else {
