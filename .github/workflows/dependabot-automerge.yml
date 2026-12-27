@@ -1,0 +1,101 @@
+name: Dependabot Auto-merge
+
+# Runs after CI succeeds on a pull request. Eligible Dependabot PRs (all
+# non-major updates and security/CVE fixes, including major security bumps) are
+# squash-merged. Non-security major updates are held for manual review.
+#
+# Merges made with GITHUB_TOKEN do not trigger `push` workflows, so CI is
+# dispatched on main after a merge; its `tag` job then creates the release tag.
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: write
+
+concurrency:
+  group: dependabot-automerge-${{ github.event.workflow_run.head_sha }}
+  cancel-in-progress: false
+
+jobs:
+  auto-merge:
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Merge eligible Dependabot PR
+        id: merge
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+
+          pr_json=$(gh api --paginate "repos/${GH_REPO}/pulls?state=open&base=main&per_page=100" \
+            | jq -cs --arg sha "$HEAD_SHA" --arg repo "$GH_REPO" '
+              add
+              | map(select(
+                  .head.sha == $sha
+                  and .draft == false
+                  and (.user.login == "dependabot[bot]" or .user.login == "app/dependabot")
+                  and (.head.repo.full_name == $repo)
+                  and (.head.ref | startswith("dependabot/"))
+                ))
+              | .[0] // empty
+            ')
+
+          if [ -z "$pr_json" ]; then
+            echo "No open Dependabot PR targeting main for ${HEAD_SHA}; nothing to do."
+            echo "merged=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          pr_number=$(printf '%s' "$pr_json" | jq -r '.number')
+          pr_title=$(printf '%s' "$pr_json" | jq -r '.title')
+          pr_body=$(printf '%s' "$pr_json" | jq -r '.body // ""')
+
+          blocked_label=$(printf '%s' "$pr_json" | jq -r '
+            [.labels[].name | ascii_downcase | select(. == "do-not-merge" or . == "hold")] | .[0] // ""
+          ')
+          if [ -n "$blocked_label" ]; then
+            echo "PR #${pr_number} has blocking label '${blocked_label}'; skipping auto-merge."
+            echo "merged=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          is_security=false
+          if grep -qiF 'This update includes a security fix' <<<"$pr_body" || \
+             printf '%s' "$pr_json" | jq -e '[.labels[].name | ascii_downcase | select(. == "security")] | length > 0' >/dev/null; then
+            is_security=true
+          fi
+
+          is_major=false
+          if grep -qE 'update-type:[[:space:]]*version-update:semver-major' <<<"$pr_body"; then
+            is_major=true
+          fi
+
+          if [ "$is_major" = "true" ] && [ "$is_security" != "true" ]; then
+            echo "Holding non-security major Dependabot PR #${pr_number} for manual review."
+            echo "merged=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          gh pr review "$pr_number" --repo "$GH_REPO" --approve \
+            --body "Auto-approved after CI passed." || true
+          gh pr merge "$pr_number" --repo "$GH_REPO" --squash --delete-branch
+
+          echo "Merged Dependabot PR #${pr_number} (${pr_title})."
+          echo "merged=true" >> "$GITHUB_OUTPUT"
+
+      - name: Trigger CI on main after merge
+        if: steps.merge.outputs.merged == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: gh workflow run test.yml --repo "$GH_REPO" --ref main
