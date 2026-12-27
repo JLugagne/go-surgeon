@@ -243,14 +243,14 @@ func TestPatch_SuccessShape_Unaffected_Issue12(t *testing.T) {
 	// Success payload uses patchBulkOutput keys, NOT errorOutput keys.
 	_, hasCode := m["code"]
 	assert.False(t, hasCode, "success StructuredContent must not carry an error \"code\" field")
-	assert.Equal(t, float64(1), m["applied"])
+	assert.Equal(t, json.Number("1"), m["applied"])
 	items, ok := m["items"].([]any)
 	require.True(t, ok, "expected items array in success payload; got %v", m["items"])
 	require.Len(t, items, 1)
 	first, ok := items[0].(map[string]any)
 	require.True(t, ok)
 	assert.Equal(t, "foo.go", first["file"])
-	assert.Equal(t, float64(1), first["applied"])
+	assert.Equal(t, json.Number("1"), first["applied"])
 }
 
 // TestPatch_SchemaHintMiddlewarePath_ErrorShape_Issue12 covers the
