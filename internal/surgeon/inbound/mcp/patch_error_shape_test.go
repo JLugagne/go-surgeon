@@ -193,9 +193,9 @@ func TestPatchDecl_ErrorShape_Issue12(t *testing.T) {
 	assertCanonicalErrorShape(t, result, "NODE_NOT_FOUND")
 }
 
-// TestPatch_PlainErrorPath_ErrorShape_Issue12 covers an error path that goes
-// through errorResult (not errorResultWithCode) — the unknown-target branch
-// in registerPatchTool. The shape contract must hold for every error path.
+// TestPatch_PlainErrorPath_ErrorShape_Issue12 covers the unknown-target
+// validation branch in registerPatchTool. Malformed input must report
+// INVALID_ARGUMENT while preserving the canonical error shape.
 func TestPatch_PlainErrorPath_ErrorShape_Issue12(t *testing.T) {
 	cs := setupTest(t, &mockCommands{}, &mockQueries{})
 
@@ -210,7 +210,7 @@ func TestPatch_PlainErrorPath_ErrorShape_Issue12(t *testing.T) {
 			},
 		},
 	})
-	assertCanonicalErrorShape(t, result, "ERROR")
+	assertCanonicalErrorShape(t, result, "INVALID_ARGUMENT")
 }
 
 // TestPatch_SuccessShape_Unaffected_Issue12 ensures the fix to the error

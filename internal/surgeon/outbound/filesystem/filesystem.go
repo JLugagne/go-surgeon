@@ -27,6 +27,16 @@ func NewFileSystem() *FileSystem {
 	return &FileSystem{root: resolveRoot()}
 }
 
+// Root returns the captured worktree root, or "" in rootless mode.
+// Callers use it to resolve relative paths before direct os/go calls so
+// they read the same location this filesystem writes.
+func (f *FileSystem) Root() string {
+	if f == nil {
+		return ""
+	}
+	return f.root
+}
+
 // ReadFile reads the content of the file at path. Reads are allowed
 // from anywhere — the worktree guard only protects writes from
 // escaping the captured root.
@@ -54,6 +64,7 @@ func (f *FileSystem) WriteFile(ctx context.Context, path string, content []byte)
 	if err := os.WriteFile(resolved, content, 0644); err != nil {
 		return nil, err
 	}
+	invalidateModuleIndex()
 	return addedImports, nil
 }
 
@@ -132,7 +143,7 @@ func warnUnresolvedImports(path string, src []byte) {
 	if err != nil {
 		return
 	}
-	for pkg := range collectUnresolvedQualifiers(f) {
+	for pkg := range collectUnresolvedQualifiersWithExtra(f, packageLevelDeclaredNames(path, f)) {
 		fmt.Fprintf(os.Stderr, "WARNING: goimports could not resolve package %q referenced in %s — you may need to add the import manually.\n", pkg, path)
 	}
 }

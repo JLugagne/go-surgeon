@@ -226,16 +226,45 @@ func parseReplacementDeclNames(replacement string) (names []string, ok bool) {
 	return collectDeclNames(f), true
 }
 
-// parseFileDeclNames parses `src` as a Go file and returns the slice of
-// top-level declaration names. Returns ok=false on parse failure so the
-// caller can defer to the standard parse validator for a better error.
+// parseFileDeclNames parses `src` as a Go file and returns declaration names
+// found both at top level and as local declarations inside function bodies.
+// Local declarations are included because a replacement fragment can be a
+// function-local multi-line declaration (e.g. `var ( a = 1; b = 2 )`) that
+// parses at top level in the synthetic replacement probe; checking only
+// top-level names in the result would false-positive on it. Returns ok=false
+// on parse failure so the caller can defer to the standard parse validator
+// for a better error.
 func parseFileDeclNames(filePath string, src []byte) (names []string, ok bool) {
 	fset := token.NewFileSet()
 	f, err := parser.ParseFile(fset, filePath, src, parser.SkipObjectResolution)
 	if err != nil {
 		return nil, false
 	}
-	return collectDeclNames(f), true
+	names = collectDeclNames(f)
+	ast.Inspect(f, func(n ast.Node) bool {
+		switch x := n.(type) {
+		case *ast.TypeSpec:
+			if x.Name != nil && x.Name.Name != "" && x.Name.Name != "_" {
+				names = append(names, x.Name.Name)
+			}
+		case *ast.ValueSpec:
+			for _, id := range x.Names {
+				if id != nil && id.Name != "" && id.Name != "_" {
+					names = append(names, id.Name)
+				}
+			}
+		case *ast.AssignStmt:
+			if x.Tok == token.DEFINE {
+				for _, lhs := range x.Lhs {
+					if id, ok := lhs.(*ast.Ident); ok && id.Name != "" && id.Name != "_" {
+						names = append(names, id.Name)
+					}
+				}
+			}
+		}
+		return true
+	})
+	return names, true
 }
 
 // collectDeclNames walks the top-level decls of f and returns each named

@@ -46,7 +46,7 @@ func registerCodegenTools(s *mcp.Server, commands service.SurgeonCommands) {
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in deriveInput) (*mcp.CallToolResult, any, error) {
 		switch in.Kind {
 		case "":
-			return errorResultWithCode("kind is required: interface_from_type, impl_from_interface, or mock_from_interface", nil), nil, nil
+			return invalidArgumentResult("kind is required: interface_from_type, impl_from_interface, or mock_from_interface"), nil, nil
 		case "interface_from_type":
 			return runDeriveInterfaceFromType(ctx, commands, in)
 		case "impl_from_interface":
@@ -54,7 +54,7 @@ func registerCodegenTools(s *mcp.Server, commands service.SurgeonCommands) {
 		case "mock_from_interface":
 			return runDeriveMockFromInterface(ctx, commands, in)
 		default:
-			return errorResultWithCode(fmt.Sprintf("unknown kind %q: must be interface_from_type, impl_from_interface, or mock_from_interface", in.Kind), nil), nil, nil
+			return invalidArgumentResult(fmt.Sprintf("unknown kind %q: must be interface_from_type, impl_from_interface, or mock_from_interface", in.Kind)), nil, nil
 		}
 	})
 
@@ -94,16 +94,16 @@ func registerCodegenTools(s *mcp.Server, commands service.SurgeonCommands) {
 
 func runDeriveInterfaceFromType(ctx context.Context, commands service.SurgeonCommands, in deriveInput) (*mcp.CallToolResult, any, error) {
 	if in.Identifier == "" {
-		return errorResultWithCode("scaffold kind=interface_from_type: identifier (source struct name) is required", nil), nil, nil
+		return invalidArgumentResult("scaffold kind=interface_from_type: identifier (source struct name) is required"), nil, nil
 	}
 	if in.Target == "" {
-		return errorResultWithCode("scaffold kind=interface_from_type: target (new interface name) is required", nil), nil, nil
+		return invalidArgumentResult("scaffold kind=interface_from_type: target (new interface name) is required"), nil, nil
 	}
 	if in.Source != "" {
-		return errorResultWithCode("scaffold kind=interface_from_type: source is not allowed (use identifier for the source struct)", nil), nil, nil
+		return invalidArgumentResult("scaffold kind=interface_from_type: source is not allowed (use identifier for the source struct)"), nil, nil
 	}
 	if (in.MockFile == "") != (in.MockName == "") {
-		return errorResultWithCode("scaffold kind=interface_from_type: mock_file and mock_name must be both set or both omitted", nil), nil, nil
+		return invalidArgumentResult("scaffold kind=interface_from_type: mock_file and mock_name must be both set or both omitted"), nil, nil
 	}
 	if err := validateGoFile(in.File); err != nil {
 		return err, nil, nil
@@ -144,19 +144,19 @@ func runDeriveInterfaceFromType(ctx context.Context, commands service.SurgeonCom
 
 func runDeriveImplFromInterface(ctx context.Context, commands service.SurgeonCommands, in deriveInput) (*mcp.CallToolResult, any, error) {
 	if in.Source == "" {
-		return errorResultWithCode("scaffold kind=impl_from_interface: source (fully qualified interface name) is required", nil), nil, nil
+		return invalidArgumentResult("scaffold kind=impl_from_interface: source (fully qualified interface name) is required"), nil, nil
 	}
 	if in.Target == "" {
-		return errorResultWithCode("scaffold kind=impl_from_interface: target (receiver type, e.g. *MyStruct) is required", nil), nil, nil
+		return invalidArgumentResult("scaffold kind=impl_from_interface: target (receiver type, e.g. *MyStruct) is required"), nil, nil
 	}
 	if in.Identifier != "" {
-		return errorResultWithCode("scaffold kind=impl_from_interface: identifier is not allowed", nil), nil, nil
+		return invalidArgumentResult("scaffold kind=impl_from_interface: identifier is not allowed"), nil, nil
 	}
 	if in.Out != "" {
-		return errorResultWithCode("scaffold kind=impl_from_interface: out is not allowed (interface_from_type only)", nil), nil, nil
+		return invalidArgumentResult("scaffold kind=impl_from_interface: out is not allowed (interface_from_type only)"), nil, nil
 	}
 	if in.MockFile != "" || in.MockName != "" {
-		return errorResultWithCode("scaffold kind=impl_from_interface: mock_file/mock_name are not allowed (interface_from_type only)", nil), nil, nil
+		return invalidArgumentResult("scaffold kind=impl_from_interface: mock_file/mock_name are not allowed (interface_from_type only)"), nil, nil
 	}
 	if err := validateGoFile(in.File); err != nil {
 		return err, nil, nil
@@ -212,19 +212,19 @@ func runDeriveImplFromInterface(ctx context.Context, commands service.SurgeonCom
 
 func runDeriveMockFromInterface(ctx context.Context, commands service.SurgeonCommands, in deriveInput) (*mcp.CallToolResult, any, error) {
 	if in.Source == "" {
-		return errorResultWithCode("scaffold kind=mock_from_interface: source (fully qualified interface name) is required", nil), nil, nil
+		return invalidArgumentResult("scaffold kind=mock_from_interface: source (fully qualified interface name) is required"), nil, nil
 	}
 	if in.Target == "" {
-		return errorResultWithCode("scaffold kind=mock_from_interface: target (mock struct name) is required", nil), nil, nil
+		return invalidArgumentResult("scaffold kind=mock_from_interface: target (mock struct name) is required"), nil, nil
 	}
 	if in.Identifier != "" {
-		return errorResultWithCode("scaffold kind=mock_from_interface: identifier is not allowed", nil), nil, nil
+		return invalidArgumentResult("scaffold kind=mock_from_interface: identifier is not allowed"), nil, nil
 	}
 	if in.Out != "" {
-		return errorResultWithCode("scaffold kind=mock_from_interface: out is not allowed (interface_from_type only)", nil), nil, nil
+		return invalidArgumentResult("scaffold kind=mock_from_interface: out is not allowed (interface_from_type only)"), nil, nil
 	}
 	if in.MockFile != "" || in.MockName != "" {
-		return errorResultWithCode("scaffold kind=mock_from_interface: mock_file/mock_name are not allowed (interface_from_type only); use target for the mock struct name", nil), nil, nil
+		return invalidArgumentResult("scaffold kind=mock_from_interface: mock_file/mock_name are not allowed (interface_from_type only); use target for the mock struct name"), nil, nil
 	}
 	if err := validateGoFile(in.File); err != nil {
 		return err, nil, nil

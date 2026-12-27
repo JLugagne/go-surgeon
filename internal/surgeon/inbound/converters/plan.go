@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"strconv"
+	"io"
 	"strings"
 
 	"github.com/JLugagne/go-surgeon/internal/surgeon/domain"
@@ -27,26 +27,17 @@ func (b *flexBool) UnmarshalJSON(data []byte) error {
 }
 
 func (b *flexBool) UnmarshalYAML(node *yaml.Node) error {
-	var raw string
 	switch node.Tag {
-	case "!!bool":
-		v, err := strconv.ParseBool(node.Value)
+	case "!!bool", "!!str":
+		v, err := parseFlexBool(node.Value)
 		if err != nil {
-			return fmt.Errorf("invalid bool %q: %w", node.Value, err)
+			return err
 		}
 		*b = flexBool(v)
 		return nil
-	case "!!str":
-		raw = node.Value
 	default:
-		raw = node.Value
+		return fmt.Errorf("invalid bool %q: expected true/false (or \"true\"/\"false\")", node.Value)
 	}
-	v, err := strconv.ParseBool(raw)
-	if err != nil {
-		return fmt.Errorf("invalid bool %q: expected true/false (or \"true\"/\"false\")", raw)
-	}
-	*b = flexBool(v)
-	return nil
 }
 
 func unmarshalFlexBool(data []byte, b *flexBool, fromJSON bool) error {
@@ -59,19 +50,31 @@ func unmarshalFlexBool(data []byte, b *flexBool, fromJSON bool) error {
 		if err := json.Unmarshal(trimmed, &s); err != nil {
 			return err
 		}
-		v, err := strconv.ParseBool(s)
+		v, err := parseFlexBool(s)
 		if err != nil {
-			return fmt.Errorf("invalid bool %q: expected \"true\" or \"false\"", s)
+			return err
 		}
 		*b = flexBool(v)
 		return nil
 	}
-	v, err := strconv.ParseBool(string(trimmed))
+	v, err := parseFlexBool(string(trimmed))
 	if err != nil {
-		return fmt.Errorf("invalid bool %q: expected true/false (or \"true\"/\"false\")", string(trimmed))
+		return err
 	}
 	*b = flexBool(v)
 	return nil
+}
+
+// parseFlexBool accepts only true/false (case-insensitive). Unlike
+// strconv.ParseBool it rejects 1/0/t/f/T/F so malformed plans fail loudly.
+func parseFlexBool(raw string) (bool, error) {
+	if strings.EqualFold(raw, "true") {
+		return true, nil
+	}
+	if strings.EqualFold(raw, "false") {
+		return false, nil
+	}
+	return false, fmt.Errorf("invalid bool %q: expected true/false (or \"true\"/\"false\")", raw)
 }
 
 // actionDTO mirrors domain.Action but uses flexBool for bool fields so string
@@ -124,6 +127,7 @@ type structPatchOpDTO struct {
 	To       string               `yaml:"to" json:"to"`
 	Type     string               `yaml:"type" json:"type"`
 	Tag      string               `yaml:"tag" json:"tag"`
+	Format   string               `yaml:"format" json:"format"`
 	Doc      string               `yaml:"doc" json:"doc"`
 	Before   string               `yaml:"before" json:"before"`
 	After    string               `yaml:"after" json:"after"`
@@ -231,6 +235,7 @@ func toDomainStructPatches(in []structPatchOpDTO) []domain.StructPatch {
 			To:       p.To,
 			Type:     p.Type,
 			Tag:      p.Tag,
+			Format:   p.Format,
 			Doc:      p.Doc,
 			Before:   p.Before,
 			After:    p.After,
@@ -317,11 +322,25 @@ func ToDomainPlan(data []byte, format string) (domain.Plan, error) {
 		if err := dec.Decode(&dto); err != nil {
 			return domain.Plan{}, fmt.Errorf("failed to unmarshal JSON plan: %w", err)
 		}
+		var trailing json.RawMessage
+		if err := dec.Decode(&trailing); err != io.EOF {
+			if err != nil {
+				return domain.Plan{}, fmt.Errorf("failed to unmarshal JSON plan: trailing data: %w", err)
+			}
+			return domain.Plan{}, fmt.Errorf("failed to unmarshal JSON plan: unexpected trailing data")
+		}
 	case FormatYAML:
 		dec := yaml.NewDecoder(bytes.NewReader(data))
 		dec.KnownFields(true)
 		if err := dec.Decode(&dto); err != nil {
 			return domain.Plan{}, fmt.Errorf("failed to unmarshal YAML plan: %w", err)
+		}
+		var trailing yaml.Node
+		if err := dec.Decode(&trailing); err != io.EOF {
+			if err != nil {
+				return domain.Plan{}, fmt.Errorf("failed to unmarshal YAML plan: trailing document: %w", err)
+			}
+			return domain.Plan{}, fmt.Errorf("failed to unmarshal YAML plan: unexpected trailing document")
 		}
 	default:
 		return domain.Plan{}, fmt.Errorf("unknown plan format %q (expected \"json\", \"yaml\", or \"\" for auto-detect)", format)

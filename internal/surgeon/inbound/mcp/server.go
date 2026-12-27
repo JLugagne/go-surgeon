@@ -29,11 +29,15 @@ Universal rules:
 - update: 'object' is optional and defaults to 'auto' (inferred from content).`
 
 // NewServer creates an MCP server with all go-surgeon tools registered.
-func NewServer(commands service.SurgeonCommands, queries service.SurgeonQueries) *mcp.Server {
+// version is reported in the MCP initialization handshake.
+func NewServer(commands service.SurgeonCommands, queries service.SurgeonQueries, version string) *mcp.Server {
+	if version == "" {
+		version = "dev"
+	}
 	s := mcp.NewServer(
 		&mcp.Implementation{
 			Name:    "go-surgeon",
-			Version: "1.0.0",
+			Version: version,
 		},
 		&mcp.ServerOptions{
 			Instructions: serverInstructions,

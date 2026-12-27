@@ -11,10 +11,7 @@ on:
     workflows: ["CI"]
     types: [completed]
 
-permissions:
-  contents: write
-  pull-requests: write
-  actions: write
+permissions: {}
 
 concurrency:
   group: dependabot-automerge-${{ github.event.workflow_run.head_sha }}
@@ -27,6 +24,10 @@ jobs:
       github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
     steps:
       - name: Merge eligible Dependabot PR
         id: merge

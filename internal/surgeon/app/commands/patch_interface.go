@@ -92,35 +92,57 @@ func (h *ExecutePlanHandler) PatchInterface(ctx context.Context, req domain.Patc
 		return domain.PatchInterfaceResult{}, err
 	}
 
-	diff := diffStrings(req.FilePath, string(src), string(newSrc))
-
-	if req.Preview {
-		return domain.PatchInterfaceResult{Diff: diff, Applied: len(req.Patches), Preview: true}, nil
-	}
-
-	addedImports, err := h.fs.WriteFile(ctx, req.FilePath, newSrc)
-	if err != nil {
+	// Stage the interface rewrite and any regenerated mock in an isolated
+	// overlay so a mock failure leaves the interface file untouched and both
+	// files commit together.
+	tx, overlay := h.transactionHandler()
+	if _, err := tx.fs.WriteFile(ctx, req.FilePath, newSrc); err != nil {
 		return domain.PatchInterfaceResult{}, &domain.Error{Code: "WRITE_ERROR", Message: "failed to write file", Err: err}
 	}
 
-	// Regenerate mock if requested and the method set changed.
 	mockUpdated := false
+	var mockOrig, mockNew []byte
 	if methodSetChanged && req.MockFile != "" && req.MockName != "" {
+		if orig, rerr := tx.fs.ReadFile(ctx, req.MockFile); rerr == nil {
+			mockOrig = orig
+		}
 		// Extract the new interface source (from the rewritten file) and pass to MockFromSource.
 		newInterfaceSrc := extractInterfaceSource(newSrc, typeSpec.Name.Name)
 		if newInterfaceSrc != "" {
-			if _, mockErr := h.MockFromSource(ctx, newInterfaceSrc, req.MockName, req.MockFile, req.FilePath); mockErr != nil {
-				return domain.PatchInterfaceResult{}, fmt.Errorf("patch applied but mock regeneration failed: %w", mockErr)
+			if _, mockErr := tx.MockFromSource(ctx, newInterfaceSrc, req.MockName, req.MockFile, req.FilePath); mockErr != nil {
+				return domain.PatchInterfaceResult{}, fmt.Errorf("failed to regenerate mock: %w", mockErr)
+			}
+			if cur, rerr := tx.fs.ReadFile(ctx, req.MockFile); rerr == nil {
+				mockNew = cur
 			}
 			mockUpdated = true
 		}
+	}
+
+	diff := diffStrings(req.FilePath, string(src), string(newSrc))
+	if mockUpdated && string(mockOrig) != string(mockNew) {
+		diff = strings.TrimRight(diff, "\n") + "\n" + diffStrings(req.MockFile, string(mockOrig), string(mockNew))
+	}
+
+	if req.Preview {
+		return domain.PatchInterfaceResult{
+			Diff:        diff,
+			Applied:     len(req.Patches),
+			Preview:     true,
+			MockUpdated: mockUpdated,
+		}, nil
+	}
+
+	planRes, err := h.commitOverlay(ctx, overlay, domain.PlanResult{})
+	if err != nil {
+		return domain.PatchInterfaceResult{}, err
 	}
 
 	return domain.PatchInterfaceResult{
 		Diff:         diff,
 		Applied:      len(req.Patches),
 		MockUpdated:  mockUpdated,
-		AddedImports: addedImports,
+		AddedImports: planRes.AddedImports,
 	}, nil
 }
 

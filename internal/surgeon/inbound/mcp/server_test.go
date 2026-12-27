@@ -142,7 +142,7 @@ func setupTest(t *testing.T, commands *mockCommands, queries *mockQueries) *mcp.
 	t.Helper()
 	ctx := context.Background()
 
-	server := surgeonmcp.NewServer(commands, queries)
+	server := surgeonmcp.NewServer(commands, queries, "test-version")
 
 	clientTransport, serverTransport := mcp.NewInMemoryTransports()
 
@@ -1430,21 +1430,19 @@ func TestErrorResultWithCode_PlainErrorSurfacesUnknown(t *testing.T) {
 	assert.Equal(t, "UNKNOWN", structuredErrorCode(t, result))
 }
 
-// TestErrorResult_PlainStringUsesGenericCode verifies that argument-validation
-// errors (which go through errorResult, not errorResultWithCode) expose a
-// generic "ERROR" code so every error path still produces structured data.
-func TestErrorResult_PlainStringUsesGenericCode(t *testing.T) {
+// TestErrorResult_ValidationUsesInvalidArgumentCode verifies that
+// argument-validation errors expose a structured INVALID_ARGUMENT code.
+func TestErrorResult_ValidationUsesInvalidArgumentCode(t *testing.T) {
 	cs := setupTest(t, &mockCommands{}, &mockQueries{})
 
-	// symbol with both query and pattern triggers the plain errorResult
-	// branch (no underlying error, just a validation string).
+	// symbol with both query and pattern triggers a handler-level validation.
 	result := callTool(t, cs, "symbol", map[string]any{
 		"query":   "Foo",
 		"pattern": "Bar",
 	})
 	require.True(t, result.IsError)
 	assert.Contains(t, resultText(t, result), "mutually exclusive")
-	assert.Equal(t, "ERROR", structuredErrorCode(t, result))
+	assert.Equal(t, "INVALID_ARGUMENT", structuredErrorCode(t, result))
 }
 
 // TestRenameSymbol_ExportChange_RejectedByDefault verifies that a case-flip
@@ -1699,9 +1697,10 @@ func TestUpdate_Auto_FuncContent(t *testing.T) {
 	cs := setupTest(t, commands, &mockQueries{})
 
 	result := callTool(t, cs, "update", map[string]any{
-		"object":  "auto",
-		"file":    "internal/domain/book.go",
-		"content": "func NewBook(title string) *Book { return &Book{Title: title} }",
+		"object":     "auto",
+		"file":       "internal/domain/book.go",
+		"identifier": "NewBook",
+		"content":    "func NewBook(title string) *Book { return &Book{Title: title} }",
 	})
 
 	assert.False(t, result.IsError)
@@ -1720,9 +1719,10 @@ func TestUpdate_Auto_StructContent(t *testing.T) {
 	cs := setupTest(t, commands, &mockQueries{})
 
 	result := callTool(t, cs, "update", map[string]any{
-		"object":  "auto",
-		"file":    "internal/domain/book.go",
-		"content": "type Book struct {\n\tTitle string\n}",
+		"object":     "auto",
+		"file":       "internal/domain/book.go",
+		"identifier": "Book",
+		"content":    "type Book struct {\n\tTitle string\n}",
 	})
 
 	assert.False(t, result.IsError)

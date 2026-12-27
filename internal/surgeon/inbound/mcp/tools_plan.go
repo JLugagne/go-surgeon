@@ -16,7 +16,7 @@ type executePlanInput struct {
 }
 
 type executePlanActionInput struct {
-	Action            string                  `json:"action" jsonschema:"action type: create_file, replace_file, add_func, update_func, delete_func, add_struct, update_struct, delete_struct, add_interface, update_interface, delete_interface, insert_call, patch_function, patch_struct, patch_interface, patch_file, patch_decl"`
+	Action            string                  `json:"action" jsonschema:"action type: create_file, replace_file, delete_file, add_func, update_func, delete_func, add_struct, update_struct, delete_struct, add_interface, update_interface, delete_interface, update_decl, insert_call, patch_function, patch_struct, patch_interface, patch_file, patch_decl"`
 	File              string                  `json:"file" jsonschema:"target file path"`
 	Package           string                  `json:"package,omitempty" jsonschema:"package import path (for cross-package operations)"`
 	Identifier        string                  `json:"identifier,omitempty" jsonschema:"AST identifier, e.g. FuncName or Receiver.Method"`
@@ -38,7 +38,7 @@ func registerExecutePlanTool(s *mcp.Server, commands service.SurgeonCommands) {
 	mcp.AddTool(s, &mcp.Tool{
 		Name: "execute_plan",
 		Description: "Apply up to 15 related AST edits atomically — any failure rolls everything back. " +
-			"Actions: create_file, replace_file, add_func, update_func, delete_func, add_struct, update_struct, delete_struct, add_interface, update_interface, delete_interface, insert_call, patch_function, patch_struct, patch_interface, patch_file, patch_decl. " +
+			"Actions: create_file, replace_file, delete_file, add_func, update_func, delete_func, add_struct, update_struct, delete_struct, add_interface, update_interface, delete_interface, update_decl, insert_call, patch_function, patch_struct, patch_interface, patch_file, patch_decl. " +
 			"In-place patch actions (patch_function, patch_struct, patch_interface, patch_file, patch_decl) carry their operations in dedicated fields: patch_function_ops, patch_struct_ops, patch_interface_ops, patch_file_ops, patch_decl_ops.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in executePlanInput) (*mcp.CallToolResult, any, error) {
 		actions := make([]domain.Action, len(in.Actions))

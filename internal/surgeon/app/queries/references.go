@@ -1,9 +1,9 @@
 package queries
 
 import (
+	"bytes"
 	"context"
 	"fmt"
-	"go/ast"
 	"go/token"
 	"go/types"
 	"os"
@@ -100,7 +100,7 @@ func (h *SurgeonQueriesHandler) resolveSymbol(ctx context.Context, query domain.
 	} else if dir == "" {
 		dir = "."
 	}
-	absDir, err := filepath.Abs(dir)
+	absDir, err := h.anchorAbs(dir)
 	if err != nil {
 		return nil, nil, nil, "", fmt.Errorf("resolve dir %q: %w", dir, err)
 	}
@@ -115,14 +115,14 @@ func (h *SurgeonQueriesHandler) resolveSymbol(ctx context.Context, query domain.
 		return nil, nil, nil, "", fmt.Errorf("no Go packages found under %q", absDir)
 	}
 
-	// Surface hard loader errors (missing deps, parse failures). A
-	// failing type-check in one package is fatal because we rely on
-	// Uses/Defs; don't silently return partial results.
+	// Surface hard loader errors (list, parse, type-check failures). These
+	// are fatal because we rely on Uses/Defs; hiding a list error turns a
+	// packaging problem into a misleading "symbol not found".
 	for _, p := range pkgs {
 		for _, e := range p.Errors {
 			// Only elevate errors from packages the user asked for.
 			// Transitive-dep errors are surfaced with a package prefix.
-			if e.Kind == packages.TypeError || e.Kind == packages.ParseError {
+			if e.Kind == packages.ListError || e.Kind == packages.TypeError || e.Kind == packages.ParseError {
 				return nil, nil, nil, "", fmt.Errorf("%s: %s", p.PkgPath, e.Msg)
 			}
 		}
@@ -130,6 +130,9 @@ func (h *SurgeonQueriesHandler) resolveSymbol(ctx context.Context, query domain.
 
 	loaded := &loadedPackages{fset: fset, pkgs: pkgs}
 
+	if query.Symbol.File != "" {
+		query.Symbol.File = h.anchorPath(query.Symbol.File)
+	}
 	obj, pkg, err := findObject(loaded, query.Symbol)
 	if err != nil {
 		return nil, nil, nil, "", err
@@ -295,10 +298,26 @@ func receiverTypeName(t types.Type) string {
 // one Location per identifier whose resolved object matches target.
 // It intentionally excludes the declaring identifier (that one lives
 // in Defs, not Uses, and we surface it via Definition).
+//
+// References are deduplicated before any source file is read, and each
+// file is read once with line offsets computed once, so line-preview
+// extraction is O(refs*log(lines)) instead of rescanning from byte 0.
 func collectReferences(target types.Object, loaded *loadedPackages) []domain.Location {
-	fileSrc := make(map[string][]byte)
-	var locations []domain.Location
+	type rawRef struct {
+		file      string
+		line      int
+		column    int
+		offset    int
+		endOffset int
+	}
+	type refKey struct {
+		file      string
+		offset    int
+		endOffset int
+	}
 
+	seen := make(map[refKey]struct{})
+	var raws []rawRef
 	for _, p := range loaded.pkgs {
 		if p.TypesInfo == nil {
 			continue
@@ -307,15 +326,46 @@ func collectReferences(target types.Object, loaded *loadedPackages) []domain.Loc
 			if !sameObject(loaded.fset, obj, target) {
 				continue
 			}
-			loc := identLocation(loaded.fset, id, fileSrc)
-			if loc.File == "" {
+			pos := loaded.fset.Position(id.Pos())
+			if pos.Filename == "" {
 				continue
 			}
-			locations = append(locations, loc)
+			end := loaded.fset.Position(id.End())
+			key := refKey{file: pos.Filename, offset: pos.Offset, endOffset: end.Offset}
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
+			raws = append(raws, rawRef{
+				file:      pos.Filename,
+				line:      pos.Line,
+				column:    pos.Column,
+				offset:    pos.Offset,
+				endOffset: end.Offset,
+			})
 		}
 	}
 
-	return dedupLocations(locations)
+	fileSrc := make(map[string][]byte)
+	fileLines := make(map[string][]int)
+	locations := make([]domain.Location, 0, len(raws))
+	for _, r := range raws {
+		src, ok := fileSrc[r.file]
+		if !ok {
+			src, _ = os.ReadFile(r.file)
+			fileSrc[r.file] = src
+			fileLines[r.file] = buildLineStarts(src)
+		}
+		locations = append(locations, domain.Location{
+			File:      r.file,
+			Line:      r.line,
+			Column:    r.column,
+			Offset:    r.offset,
+			EndOffset: r.endOffset,
+			LineText:  lineTextAtOffset(src, fileLines[r.file], r.offset),
+		})
+	}
+	return locations
 }
 
 // sameObject handles two corner cases where go/types models the same
@@ -348,24 +398,43 @@ func objectPosKey(fset *token.FileSet, obj types.Object) string {
 	return fmt.Sprintf("%s:%d:%s", pos.Filename, pos.Offset, obj.Name())
 }
 
-// identLocation turns an *ast.Ident into a domain.Location, lazily
-// loading the enclosing file's source so we can attach a LineText
-// preview for CLI/MCP consumption.
-func identLocation(fset *token.FileSet, id *ast.Ident, fileSrc map[string][]byte) domain.Location {
-	pos := fset.Position(id.Pos())
-	if pos.Filename == "" {
-		return domain.Location{}
+// buildLineStarts returns the byte offset of the start of each line in src.
+func buildLineStarts(src []byte) []int {
+	if len(src) == 0 {
+		return nil
 	}
-	line := readLine(fileSrc, pos.Filename, pos.Line)
-	endPos := fset.Position(id.End())
-	return domain.Location{
-		File:      pos.Filename,
-		Line:      pos.Line,
-		Column:    pos.Column,
-		Offset:    pos.Offset,
-		EndOffset: endPos.Offset,
-		LineText:  line,
+	starts := make([]int, 1, 1+bytes.Count(src, []byte{'\n'}))
+	for i, b := range src {
+		if b == '\n' {
+			starts = append(starts, i+1)
+		}
 	}
+	return starts
+}
+
+// lineTextAtOffset returns the raw text of the line containing offset,
+// binary-searching the precomputed line-start offsets and trimming the line
+// terminator.
+func lineTextAtOffset(src []byte, starts []int, offset int) string {
+	if len(src) == 0 || len(starts) == 0 || offset < 0 || offset > len(src) {
+		return ""
+	}
+	idx := sort.Search(len(starts), func(i int) bool { return starts[i] > offset }) - 1
+	if idx < 0 {
+		idx = 0
+	}
+	start := starts[idx]
+	end := len(src)
+	if idx+1 < len(starts) {
+		end = starts[idx+1] - 1
+	}
+	if start > end || start > len(src) {
+		return ""
+	}
+	if end > len(src) {
+		end = len(src)
+	}
+	return strings.TrimRight(string(src[start:end]), "\r\n")
 }
 
 // objectLocation mirrors identLocation but for a types.Object's
@@ -380,8 +449,8 @@ func objectLocation(obj types.Object, loaded *loadedPackages) domain.Location {
 	if pos.Filename == "" {
 		return domain.Location{}
 	}
-	fileSrc := make(map[string][]byte)
-	line := readLine(fileSrc, pos.Filename, pos.Line)
+	src, _ := os.ReadFile(pos.Filename)
+	line := lineTextAtOffset(src, buildLineStarts(src), pos.Offset)
 	return domain.Location{
 		File:      pos.Filename,
 		Line:      pos.Line,
@@ -390,58 +459,6 @@ func objectLocation(obj types.Object, loaded *loadedPackages) domain.Location {
 		EndOffset: pos.Offset + len(obj.Name()),
 		LineText:  line,
 	}
-}
-
-// readLine returns the raw text of the given 1-based line in filename,
-// caching file contents in fileSrc so we don't re-read them per match.
-func readLine(fileSrc map[string][]byte, filename string, line int) string {
-	src, ok := fileSrc[filename]
-	if !ok {
-		src, _ = os.ReadFile(filename)
-		fileSrc[filename] = src
-	}
-	if len(src) == 0 {
-		return ""
-	}
-	cur := 1
-	start := 0
-	for i, b := range src {
-		if cur == line {
-			end := i + 1
-			// Find line end.
-			for j := i; j < len(src); j++ {
-				if src[j] == '\n' {
-					end = j
-					break
-				}
-				end = j + 1
-			}
-			return strings.TrimRight(string(src[start:end]), "\r\n")
-		}
-		if b == '\n' {
-			cur++
-			start = i + 1
-		}
-	}
-	return ""
-}
-
-// dedupLocations removes exact duplicates (same file + offset) from
-// the reference list. Go's type checker can attribute the same
-// identifier more than once when a file is loaded as part of multiple
-// packages (common with Tests=true).
-func dedupLocations(locs []domain.Location) []domain.Location {
-	seen := make(map[string]struct{}, len(locs))
-	out := make([]domain.Location, 0, len(locs))
-	for _, l := range locs {
-		key := fmt.Sprintf("%s:%d:%d", l.File, l.Offset, l.EndOffset)
-		if _, ok := seen[key]; ok {
-			continue
-		}
-		seen[key] = struct{}{}
-		out = append(out, l)
-	}
-	return out
 }
 
 // sortLocations sorts by file, then line, then column.

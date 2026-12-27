@@ -48,7 +48,7 @@ func (h *ExecutePlanHandler) PatchFunctionBulk(ctx context.Context, req domain.P
 		}
 	}
 
-	previewH, overlay := h.previewHandler()
+	previewH, overlay := h.transactionHandler()
 	items := make([]domain.PatchFunctionResult, len(req.Items))
 	for i, it := range req.Items {
 		// Force Preview=false so the write lands in the overlay buffer and

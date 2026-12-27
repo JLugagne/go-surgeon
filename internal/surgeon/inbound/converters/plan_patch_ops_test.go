@@ -141,3 +141,28 @@ func TestToDomainPlanYAMLPatchStructAndFileOps(t *testing.T) {
 		t.Fatalf("patch_decl_ops mismatch: %+v", plan.Actions[3].PatchDeclOps)
 	}
 }
+
+func TestToDomainPlanYAMLPatchStructAutoTagFormat(t *testing.T) {
+	yamlPlan := `actions:
+  - action: patch_struct
+    file: internal/foo/bar.go
+    identifier: User
+    patch_struct_ops:
+      - op: auto_tag
+        format: json
+`
+	plan, err := converters.ToDomainPlan([]byte(yamlPlan), converters.FormatYAML)
+	if err != nil {
+		t.Fatalf("ToDomainPlan(YAML) returned error: %v", err)
+	}
+	if len(plan.Actions) != 1 || len(plan.Actions[0].PatchStructOps) != 1 {
+		t.Fatalf("unexpected plan: %+v", plan)
+	}
+	p := plan.Actions[0].PatchStructOps[0]
+	if p.Op != domain.StructPatchOpAutoTag {
+		t.Fatalf("expected auto_tag op, got %q", p.Op)
+	}
+	if p.Format != "json" {
+		t.Fatalf("expected format json, got %q", p.Format)
+	}
+}

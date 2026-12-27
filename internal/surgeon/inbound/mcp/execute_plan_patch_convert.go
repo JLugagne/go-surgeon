@@ -58,6 +58,7 @@ func toStructPatches(in []structPatchOpInput) []domain.StructPatch {
 			To:       p.To,
 			Type:     p.Type,
 			Tag:      p.Tag,
+			Format:   p.Format,
 			Doc:      p.Doc,
 			Before:   p.Before,
 			After:    p.After,

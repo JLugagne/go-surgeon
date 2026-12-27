@@ -79,7 +79,7 @@ func registerReferencesTools(s *mcp.Server, queries service.SurgeonQueries) {
 		Description: "Locate the declaration of a Go symbol (function, method, type, var, const, or struct field). Key parameter: 'name' (not 'query') — the exact symbol name. Resolution is type-aware via go/packages — works across packages, including when the same name exists in multiple packages. Returns file:line:column of the defining identifier. Pair name with receiver/package/file+line when ambiguous. Works on dependencies via module='github.com/org/repo' — paths are returned relative to the module root.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in referencesInput) (*mcp.CallToolResult, any, error) {
 		if in.Name == "" {
-			return errorResult("find_definition: name is required"), nil, nil
+			return invalidArgumentResult("find_definition: name is required"), nil, nil
 		}
 		q := domain.ReferencesQuery{
 			Symbol: domain.SymbolRef{
@@ -109,7 +109,7 @@ func registerReferencesTools(s *mcp.Server, queries service.SurgeonQueries) {
 		Description: "Find every reference to a Go symbol across the module, using go/packages type information. Key parameter: 'name' (not 'query') — the exact symbol name. Returns file:line:column for each use, deduplicated and sorted. Set include_definition=true to also get the declaration site in one call. Use this before a rename to preview impact. Works on dependencies via module='github.com/org/repo' — paths are returned relative to the module root.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in referencesInput) (*mcp.CallToolResult, any, error) {
 		if in.Name == "" {
-			return errorResult("find_references: name is required"), nil, nil
+			return invalidArgumentResult("find_references: name is required"), nil, nil
 		}
 		q := domain.ReferencesQuery{
 			Symbol: domain.SymbolRef{
@@ -143,10 +143,10 @@ func registerRenameTool(s *mcp.Server, commands service.SurgeonCommands) {
 		Description: "Rename a Go symbol and every reference to it across the module. Type-aware: walks go/packages type information so only identifiers that resolve to the same declaration are rewritten (no false positives on same-named but unrelated identifiers). Rejects renames that would change export status or collide with an existing name in the same scope. Pass allow_export_change=true to opt in to a case-flip rename (foo → Foo or Foo → foo); the result will include a warning and the text output is prefixed with an export-changed notice. Set preview=true to list every site without writing.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in renameInput) (*mcp.CallToolResult, any, error) {
 		if in.Name == "" {
-			return errorResult("rename_symbol: name is required"), nil, nil
+			return invalidArgumentResult("rename_symbol: name is required"), nil, nil
 		}
 		if in.NewName == "" {
-			return errorResult("rename_symbol: new_name is required"), nil, nil
+			return invalidArgumentResult("rename_symbol: new_name is required"), nil, nil
 		}
 		r := domain.RenameRequest{
 			Symbol: domain.SymbolRef{

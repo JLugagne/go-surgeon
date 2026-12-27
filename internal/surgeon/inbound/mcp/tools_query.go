@@ -110,16 +110,16 @@ func registerQueryTools(s *mcp.Server, queries service.SurgeonQueries) {
 
 		atLineSet := in.AtLine > 0
 		if atLineSet && (in.Query != "" || in.Pattern != "") {
-			return errorResult("at_line is mutually exclusive with query and pattern"), nil, nil
+			return invalidArgumentResult("at_line is mutually exclusive with query and pattern"), nil, nil
 		}
 		if in.Query != "" && in.Pattern != "" {
-			return errorResult("query and pattern are mutually exclusive — set one"), nil, nil
+			return invalidArgumentResult("query and pattern are mutually exclusive — set one"), nil, nil
 		}
 		if !atLineSet && in.Query == "" && in.Pattern == "" {
-			return errorResult("one of query, pattern, or at_line (with file) is required"), nil, nil
+			return invalidArgumentResult("one of query, pattern, or at_line (with file) is required"), nil, nil
 		}
 		if atLineSet && in.File == "" {
-			return errorResult("file is required when at_line is set"), nil, nil
+			return invalidArgumentResult("file is required when at_line is set"), nil, nil
 		}
 
 		if atLineSet {

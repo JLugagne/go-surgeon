@@ -82,10 +82,10 @@ func registerBatchQueryTool(s *mcp.Server, queries service.SurgeonQueries) {
 		Description: "Run up to 10 read-only queries (symbol, overview, find_references, find_definition) in one round-trip. Results are returned in input order. Fail-soft: a failing sub-query is reported as an error entry and the others still return. Share the packages loader cache across items — cheaper than N separate calls on a single repo.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in batchQueryInput) (*mcp.CallToolResult, any, error) {
 		if len(in.Queries) == 0 {
-			return errorResult("batch_query: queries is required and must contain at least one item"), nil, nil
+			return invalidArgumentResult("batch_query: queries is required and must contain at least one item"), nil, nil
 		}
 		if len(in.Queries) > maxBatchQueries {
-			return errorResult(fmt.Sprintf("batch_query: too many sub-queries (%d); maximum is %d", len(in.Queries), maxBatchQueries)), nil, nil
+			return invalidArgumentResult(fmt.Sprintf("batch_query: too many sub-queries (%d); maximum is %d", len(in.Queries), maxBatchQueries)), nil, nil
 		}
 
 		results := make([]batchQueryResult, len(in.Queries))

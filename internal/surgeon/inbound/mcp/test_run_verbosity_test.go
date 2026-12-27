@@ -16,7 +16,7 @@ import (
 // failures while collapsing passes.
 func makeTestCases(passes, fails int) []domain.TestCaseResult {
 	out := make([]domain.TestCaseResult, 0, passes+fails)
-	for i := 0; i < passes; i++ {
+	for i := range passes {
 		out = append(out, domain.TestCaseResult{
 			Package:   "pkg",
 			Name:      fmt.Sprintf("TestPass%d", i),
@@ -24,7 +24,7 @@ func makeTestCases(passes, fails int) []domain.TestCaseResult {
 			ElapsedMS: 10 + i,
 		})
 	}
-	for i := 0; i < fails; i++ {
+	for i := range fails {
 		out = append(out, domain.TestCaseResult{
 			Package:        "pkg",
 			Name:           fmt.Sprintf("TestFail%d", i),

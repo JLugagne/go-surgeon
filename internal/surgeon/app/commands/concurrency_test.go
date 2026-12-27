@@ -105,7 +105,7 @@ func TestConcurrentSameFileWrites_LoseNoEdits(t *testing.T) {
 
 	var b strings.Builder
 	b.WriteString("package p\n\n")
-	for i := 0; i < n; i++ {
+	for i := range n {
 		b.WriteString("func f")
 		b.WriteString(strconv.Itoa(i))
 		b.WriteString("() int { return ")
@@ -118,7 +118,7 @@ func TestConcurrentSameFileWrites_LoseNoEdits(t *testing.T) {
 	start := make(chan struct{})
 	var wg sync.WaitGroup
 	errs := make([]error, n)
-	for i := 0; i < n; i++ {
+	for i := range n {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
@@ -138,11 +138,11 @@ func TestConcurrentSameFileWrites_LoseNoEdits(t *testing.T) {
 	close(start)
 	wg.Wait()
 
-	for i := 0; i < n; i++ {
+	for i := range n {
 		require.NoErrorf(t, errs[i], "patch for f%d failed", i)
 	}
 	final := fs.content(path)
-	for i := 0; i < n; i++ {
+	for i := range n {
 		assert.Containsf(t, final, "return "+strconv.Itoa(i*100), "edit for f%d was lost", i)
 	}
 	assert.Equalf(t, 1, fs.maxConcurrent(path), "writes to the same file must be serialized")

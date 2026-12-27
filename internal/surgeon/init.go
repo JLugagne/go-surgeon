@@ -111,7 +111,7 @@ func Setup(version string) Runner {
 			Use:   "mcp",
 			Short: "Start the MCP server over stdio",
 			RunE: func(cmd *cobra.Command, args []string) error {
-				s := surgeonmcp.NewServer(executePlanHandler, queriesHandler)
+				s := surgeonmcp.NewServer(executePlanHandler, queriesHandler, version)
 				return s.Run(cmd.Context(), &mcp.StdioTransport{})
 			},
 		})

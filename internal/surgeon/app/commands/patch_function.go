@@ -179,6 +179,10 @@ func (h *ExecutePlanHandler) PatchFunction(ctx context.Context, req domain.Patch
 	}
 	afterFuncEdits := map[int]afterFuncEdit{}
 	for i, p := range req.Patches {
+		if p.Occurrence < -1 {
+			errs = append(errs, fmt.Sprintf("patch #%d (%s): occurrence %d is invalid (use 0 for unique, 1..N for a specific match, or -1 for all matches)", i+1, p.Op, p.Occurrence))
+			continue
+		}
 		if p.Op == domain.PatchOpSetSignature {
 			// On a Parent>closure[N] identifier, rewrite the closure
 			// literal's signature — never the outer function's.
@@ -266,7 +270,11 @@ func (h *ExecutePlanHandler) PatchFunction(ctx context.Context, req domain.Patch
 				errs = append(errs, fmt.Sprintf("patch #%d (replace): replacement has more closing braces than opening ones — it would consume the function's own '}'. Ensure braces in the replacement are balanced.", i+1))
 				continue
 			}
-			ls, le, lrepl := buildLineModeEdit(p, origBody, start, end)
+			ls, le, lrepl, lineErr := buildLineModeEdit(p, origBody, start, end)
+			if lineErr != nil {
+				errs = append(errs, fmt.Sprintf("patch #%d: %v", i+1, lineErr))
+				continue
+			}
 			edits[i] = resolvedEdit{start: ls, end: le, replacement: lrepl, patch: i + 1}
 			if p.Op == domain.PatchOpReplace {
 				replaceChecks = append(replaceChecks, replaceValidation{Index: i + 1, Replacement: lrepl, Match: origBody[ls:le], PreBody: origBody})
@@ -575,9 +583,26 @@ func (h *ExecutePlanHandler) PatchFunction(ctx context.Context, req domain.Patch
 			insertOff += len(code)
 		}
 	}
-	// Apply signature edits (set_signature). Their offsets are absolute in src
-	// and unchanged in newSrc because sig edits sit before the body range.
+	// Apply signature edits (set_signature). Offsets are absolute in src;
+	// translate them through the body splice (and its edit deltas) before
+	// applying so a body edit that changes length cannot invalidate them.
 	if len(sigEdits) > 0 {
+		bodyStart := lbraceOff + 1
+		bodyEndOrig := rbraceOff
+		bodyEndNew := lbraceOff + 1 + len(newBody)
+		mapOrigToNewSrc := func(off int) int {
+			if off <= bodyStart {
+				return off
+			}
+			if off >= bodyEndOrig {
+				return bodyEndNew + (off - bodyEndOrig)
+			}
+			return bodyStart + mapBodyOffset(off-bodyStart, allEdits)
+		}
+		for i := range sigEdits {
+			sigEdits[i].start = mapOrigToNewSrc(sigEdits[i].start)
+			sigEdits[i].end = mapOrigToNewSrc(sigEdits[i].end)
+		}
 		sort.Slice(sigEdits, func(a, b int) bool { return sigEdits[a].start > sigEdits[b].start })
 		for _, se := range sigEdits {
 			newSrc = append(newSrc[:se.start], append([]byte(se.replacement), newSrc[se.end:]...)...)
@@ -624,13 +649,11 @@ func (h *ExecutePlanHandler) PatchFunction(ctx context.Context, req domain.Patch
 		sort.Slice(pendingCtx, func(a, b int) bool { return pendingCtx[a].bodyRelStart < pendingCtx[b].bodyRelStart })
 		// Use newBody directly; compute the line where each insert landed.
 		for _, pc := range pendingCtx {
-			// The inserted text ends at bodyRelStart+insertedBytes-1 in newBody.
-			// bodyRelStart is the offset BEFORE the insertion in the edited body.
-			// Convert to a file-absolute line: lines in file up to lbraceOff+1+bodyRelStart+1.
-			fileOff := lbraceOff + 1 + pc.bodyRelStart
-			if fileOff > len(newSrc) {
-				fileOff = len(newSrc)
-			}
+			// bodyRelStart was an offset in origBody. Translate it through
+			// every resolved edit (earlier edits may have shifted it) before
+			// converting it to a file-absolute line.
+			mappedRel := mapBodyOffset(pc.bodyRelStart, allEdits)
+			fileOff := min(lbraceOff+1+mappedRel, len(newSrc))
 			insertLine := 1 + strings.Count(string(newSrc[:fileOff]), "\n")
 			// If the insert happened at a line-end offset, the inserted
 			// line is on the NEXT line number.
@@ -665,6 +688,21 @@ type resolvedEdit struct {
 	start, end  int
 	replacement string
 	patch       int
+}
+
+// mapBodyOffset translates a byte offset in the original body into the
+// corresponding offset after all resolved edits have been applied. Each edit
+// whose start lies before origOff contributes its length delta; the edit's
+// own insertion (start == origOff) is deliberately not counted so point
+// insertions map to their insertion position.
+func mapBodyOffset(origOff int, edits []resolvedEdit) int {
+	delta := 0
+	for _, e := range edits {
+		if e.start < origOff {
+			delta += len(e.replacement) - (e.end - e.start)
+		}
+	}
+	return origOff + delta
 }
 
 // editOverlapErrors returns one message per pair of resolved edits whose byte
@@ -975,6 +1013,9 @@ func mapNormBodyToOrig(orig, normOrig string, normStart, normEnd int) (int, int)
 		oi++
 	}
 
+	isSpace := func(c byte) bool {
+		return c == ' ' || c == '\t' || c == '\n' || c == '\r'
+	}
 	for ni < len(normOrig) && oi < len(orig) {
 		if ni == normStart {
 			origStart = oi
@@ -983,20 +1024,24 @@ func mapNormBodyToOrig(orig, normOrig string, normStart, normEnd int) (int, int)
 			return origStart, oi
 		}
 		nc := normOrig[ni]
-		oc := orig[oi]
-		switch nc {
-		case oc:
+		if nc == ' ' {
+			// The normalized string collapses every whitespace run to a
+			// single space; skip the ENTIRE corresponding run in orig so a
+			// multi-space/tab/newline gap still maps back correctly.
+			if !isSpace(orig[oi]) {
+				return -1, -1
+			}
 			ni++
-			oi++
-		case ' ':
-			// The normalized string has a space; orig may have multiple ws chars.
-			ni++
-			for oi < len(orig) && (orig[oi] == ' ' || orig[oi] == '\t' || orig[oi] == '\n' || orig[oi] == '\r') {
+			for oi < len(orig) && isSpace(orig[oi]) {
 				oi++
 			}
-		default:
+			continue
+		}
+		if orig[oi] != nc {
 			return -1, -1
 		}
+		ni++
+		oi++
 	}
 	if ni == normEnd && origStart >= 0 {
 		return origStart, oi
@@ -1139,14 +1184,8 @@ func firstErrorSnippet(src []byte, parseErr error) string {
 		return ""
 	}
 	var b strings.Builder
-	start := line - 2
-	if start < 1 {
-		start = 1
-	}
-	end := line + 1
-	if end > len(lines) {
-		end = len(lines)
-	}
+	start := max(line-2, 1)
+	end := min(line+1, len(lines))
 	for i := start; i <= end; i++ {
 		fmt.Fprintf(&b, "  %4d | %s\n", i, lines[i-1])
 		if i == line && col > 0 {
@@ -1209,7 +1248,7 @@ func suggestClosestLines(body, needle string, top int) string {
 
 	// Split into original lines with their 1-based numbering.
 	lineNo := 1
-	for _, line := range strings.Split(body, "\n") {
+	for line := range strings.SplitSeq(body, "\n") {
 		score := 0
 		for _, t := range tokenize(line) {
 			if _, ok := needleSet[t]; ok {
@@ -1354,7 +1393,13 @@ func resolveBodyLineRange(origBody string, bodyStartLine, fromLine, toLine int) 
 	if fromLine <= 0 || toLine < fromLine {
 		return 0, 0, false
 	}
-	// origBody starts immediately after '{'. Line of offset 0 is bodyStartLine.
+	// origBody starts immediately after '{'. Its first character sits on
+	// bodyStartLine and every newline advances one line, so the real last
+	// body line is bodyStartLine + number of newlines.
+	lastLine := bodyStartLine + strings.Count(origBody, "\n")
+	if fromLine < bodyStartLine || toLine > lastLine {
+		return 0, 0, false
+	}
 	// Advance through the body tracking where each line starts.
 	line := bodyStartLine
 	startOff := -1
@@ -1379,6 +1424,11 @@ func resolveBodyLineRange(origBody string, bodyStartLine, fromLine, toLine int) 
 		return 0, 0, false
 	}
 	if endOff < 0 {
+		if toLine != lastLine {
+			return 0, 0, false
+		}
+		// The range reaches the final body line, which has no following
+		// newline to trigger the toLine+1 boundary above.
 		endOff = len(origBody)
 	}
 	return startOff, endOff, true
@@ -1388,10 +1438,9 @@ func resolveBodyLineRange(origBody string, bodyStartLine, fromLine, toLine int) 
 // into a resolvedEdit ready for Phase 2 application. start/end are byte
 // offsets into origBody (already resolved from line numbers).
 //
-// Returns start, end, replacement. Unknown ops return an empty replacement
-// with start==end==0 (the caller should have rejected them earlier, but we
-// don't panic on surprise input).
-func buildLineModeEdit(p domain.FunctionPatch, origBody string, start, end int) (int, int, string) {
+// Unknown ops return an error rather than silently treating the range as
+// a replace (which deleted lines when Replace was empty).
+func buildLineModeEdit(p domain.FunctionPatch, origBody string, start, end int) (int, int, string, error) {
 	switch p.Op {
 	case domain.PatchOpReplace:
 		repl := p.Replace
@@ -1406,22 +1455,22 @@ func buildLineModeEdit(p domain.FunctionPatch, origBody string, start, end int) 
 		if end > start && origBody[end-1] == '\n' && (repl == "" || repl[len(repl)-1] != '\n') {
 			repl += "\n"
 		}
-		return start, end, repl
+		return start, end, repl, nil
 	case domain.PatchOpInsertBefore:
 		indent := lineIndent(origBody, start)
 		line := indent + strings.TrimSpace(p.Code) + "\n"
-		return start, start, line
+		return start, start, line, nil
 	case domain.PatchOpInsertAfter:
 		indent := lineIndent(origBody, start)
 		line := indent + strings.TrimSpace(p.Code) + "\n"
-		return end, end, line
+		return end, end, line, nil
 	case domain.PatchOpDelete:
-		return start, end, ""
+		return start, end, "", nil
 	}
 	// PatchOpWrap in line mode isn't defined — wrap is always about
 	// wrapping a matched substring, which doesn't map cleanly to a line
 	// range. Callers using line mode should pick a different op.
-	return start, end, p.Replace
+	return 0, 0, "", fmt.Errorf("unknown op %q (must be replace, insert_before, insert_after, delete)", p.Op)
 }
 
 // formatNumberedSource returns the file region between startOff..endOff

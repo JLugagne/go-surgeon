@@ -16,7 +16,7 @@ import (
 // --- Action tools (create / update / delete) ---
 
 type createInput struct {
-	Object     string `json:"object" jsonschema:"what to create: file, func, or struct"`
+	Object     string `json:"object" jsonschema:"what to create: file, func, struct, or auto"`
 	File       string `json:"file" jsonschema:"target file path"`
 	Content    string `json:"content" jsonschema:"raw Go source code, no package declaration or imports"`
 	Identifier string `json:"identifier,omitempty" jsonschema:"ignored — identifier is inferred from content; accepted to avoid validation errors"`
@@ -27,7 +27,7 @@ type createInput struct {
 type updateInput struct {
 	Object     string `json:"object,omitempty" jsonschema:"what to update: file, func, struct, or auto (default); auto infers from content"`
 	File       string `json:"file" jsonschema:"target file path"`
-	Identifier string `json:"identifier,omitempty" jsonschema:"AST identifier, e.g. FuncName or Receiver.Method, required for func and struct"`
+	Identifier string `json:"identifier,omitempty" jsonschema:"AST identifier, e.g. FuncName or Receiver.Method; required for non-file updates (func, struct, interface, decl)"`
 	Content    string `json:"content" jsonschema:"raw Go source code, no package declaration or imports"`
 	Doc        string `json:"doc,omitempty" jsonschema:"set or replace the doc comment (raw text without // prefix)"`
 	StripDoc   bool   `json:"strip_doc,omitempty" jsonschema:"remove the existing doc comment"`
@@ -36,7 +36,7 @@ type updateInput struct {
 }
 
 type deleteInput struct {
-	Object     string `json:"object" jsonschema:"what to delete: func or struct"`
+	Object     string `json:"object" jsonschema:"what to delete: file, func, or struct"`
 	File       string `json:"file" jsonschema:"target file path"`
 	Identifier string `json:"identifier,omitempty" jsonschema:"AST identifier (e.g. FuncName or Receiver.Method); not required when object=file"`
 	Preview    bool   `json:"preview,omitempty" jsonschema:"if true, return diff without writing the file"`
@@ -75,7 +75,7 @@ func registerActionTools(s *mcp.Server, commands service.SurgeonCommands) {
 			var ok bool
 			actionType, ok = createObjectMap[in.Object]
 			if !ok {
-				return errorResult(fmt.Sprintf("invalid object %q: must be file, func, struct, or auto", in.Object)), nil, nil
+				return invalidArgumentResult(fmt.Sprintf("invalid object %q: must be file, func, struct, or auto", in.Object)), nil, nil
 			}
 		}
 
@@ -119,7 +119,7 @@ func registerActionTools(s *mcp.Server, commands service.SurgeonCommands) {
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "update",
-		Description: "Replace a whole function, method, struct, or file. content is the complete new declaration. For small changes inside a function body, prefer patch target=function. object defaults to 'auto', which infers from content (func/type/file). Doc comments are kept unless doc or strip_doc=true. preview=true returns a diff.",
+		Description: "Replace a whole function, method, struct, interface, declaration, or file. content is the complete new declaration. For small changes inside a function body, prefer patch target=function. object defaults to 'auto', which infers from content (func/struct/interface/decl/full file). Doc comments are kept unless doc or strip_doc=true. preview=true returns a diff.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in updateInput) (*mcp.CallToolResult, any, error) {
 		if err := validateGoFile(in.File); err != nil {
 			return err, nil, nil
@@ -137,8 +137,11 @@ func registerActionTools(s *mcp.Server, commands service.SurgeonCommands) {
 			var ok bool
 			actionType, ok = updateObjectMap[in.Object]
 			if !ok {
-				return errorResult(fmt.Sprintf("invalid object %q: must be file, func, struct, or auto", in.Object)), nil, nil
+				return invalidArgumentResult(fmt.Sprintf("invalid object %q: must be file, func, struct, or auto", in.Object)), nil, nil
 			}
+		}
+		if actionType != domain.ActionTypeReplaceFile && strings.TrimSpace(in.Identifier) == "" {
+			return invalidArgumentResult(fmt.Sprintf("ERROR (update %s): identifier is required (only object=file can omit it)", in.Object)), nil, nil
 		}
 
 		result, err := commands.ExecutePlan(ctx, domain.Plan{
@@ -191,7 +194,10 @@ func registerActionTools(s *mcp.Server, commands service.SurgeonCommands) {
 		}
 		actionType, ok := deleteObjectMap[in.Object]
 		if !ok {
-			return errorResult(fmt.Sprintf("invalid object %q: must be file, func, or struct", in.Object)), nil, nil
+			return invalidArgumentResult(fmt.Sprintf("invalid object %q: must be file, func, or struct", in.Object)), nil, nil
+		}
+		if actionType != domain.ActionTypeDeleteFile && strings.TrimSpace(in.Identifier) == "" {
+			return invalidArgumentResult(fmt.Sprintf("ERROR (delete %s): identifier is required (only object=file can omit it)", in.Object)), nil, nil
 		}
 
 		result, err := commands.ExecutePlan(ctx, domain.Plan{
@@ -300,7 +306,7 @@ func classifyCreateContent(content string) domain.ActionType {
 func classifyUpdateContent(content string) (domain.ActionType, *mcp.CallToolResult) {
 	kind, ok := classifyDeclContent(content)
 	if !ok {
-		return "", errorResult("update object=auto: content is not parseable Go (neither a single declaration nor a full file with a package clause) — fix the content or pass object explicitly (file, func, struct)")
+		return "", invalidArgumentResult("update object=auto: content is not parseable Go (neither a single declaration nor a full file with a package clause) — fix the content or pass object explicitly (file, func, struct)")
 	}
 	switch kind {
 	case "func":
@@ -314,6 +320,6 @@ func classifyUpdateContent(content string) (domain.ActionType, *mcp.CallToolResu
 	case "file":
 		return domain.ActionTypeReplaceFile, nil
 	default:
-		return "", errorResult("update object=auto: content contains multiple declarations; update targets a single declaration — use execute_plan for several edits, or pass object=file with full file content to replace the whole file")
+		return "", invalidArgumentResult("update object=auto: content contains multiple declarations; update targets a single declaration — use execute_plan for several edits, or pass object=file with full file content to replace the whole file")
 	}
 }

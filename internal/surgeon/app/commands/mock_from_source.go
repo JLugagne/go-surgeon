@@ -14,10 +14,54 @@ import (
 
 // astMethod holds extracted method info from an interface AST.
 type astMethod struct {
-	Name       string
-	ParamsSrc  string // "(ctx context.Context, id string)"
-	ResultsSrc string // "error" or "(int, error)"
-	CallArgs   string // "ctx, id"
+	Name        string
+	ParamsSrc   string // "(ctx context.Context, id string)"
+	ResultsSrc  string // "error" or "(int, error)"
+	CallArgs    string // "ctx, id"
+	ParamNames  []string
+	ResultNames []string
+}
+
+// chooseReceiverName picks base unless it collides with one of the names in
+// used, in which case it appends underscores until unique.
+func chooseReceiverName(base string, used map[string]bool) string {
+	if !used[base] {
+		return base
+	}
+	cand := base + "_"
+	for used[cand] {
+		cand += "_"
+	}
+	return cand
+}
+
+func methodUsedNames(m astMethod) map[string]bool {
+	used := make(map[string]bool, len(m.ParamNames)+len(m.ResultNames))
+	for _, n := range m.ParamNames {
+		if n != "" && n != "_" {
+			used[n] = true
+		}
+	}
+	for _, n := range m.ResultNames {
+		if n != "" && n != "_" {
+			used[n] = true
+		}
+	}
+	return used
+}
+
+// collectFieldNames returns every identifier name declared in a field list.
+func collectFieldNames(list *ast.FieldList) []string {
+	if list == nil {
+		return nil
+	}
+	var names []string
+	for _, field := range list.List {
+		for _, id := range field.Names {
+			names = append(names, id.Name)
+		}
+	}
+	return names
 }
 
 // MockFromSource generates a mock struct from raw interface source code using go/ast.
@@ -61,7 +105,10 @@ func (h *ExecutePlanHandler) MockFromSource(ctx context.Context, interfaceSource
 	}
 
 	src := []byte(wrappedSrc)
-	methods := extractInterfaceMethods(src, fset, ifaceType)
+	methods, err := extractInterfaceMethods(src, fset, ifaceType)
+	if err != nil {
+		return "", err
+	}
 
 	// Collect package qualifiers used in the interface (e.g. "domain", "context")
 	// and resolve them to import paths via the interface file's own imports.
@@ -84,14 +131,15 @@ func (h *ExecutePlanHandler) MockFromSource(ctx context.Context, interfaceSource
 	body.WriteString("}\n")
 
 	for _, m := range methods {
-		fmt.Fprintf(&body, "\nfunc (m *%s) %s%s %s {\n", receiverName, m.Name, m.ParamsSrc, m.ResultsSrc)
-		fmt.Fprintf(&body, "\tif m.%sFunc == nil {\n", m.Name)
+		recv := chooseReceiverName("m", methodUsedNames(m))
+		fmt.Fprintf(&body, "\nfunc (%s *%s) %s%s %s {\n", recv, receiverName, m.Name, m.ParamsSrc, m.ResultsSrc)
+		fmt.Fprintf(&body, "\tif %s.%sFunc == nil {\n", recv, m.Name)
 		fmt.Fprintf(&body, "\t\tpanic(\"%s.%sFunc not set\")\n", receiverName, m.Name)
 		body.WriteString("\t}\n")
 		if m.ResultsSrc != "" {
-			fmt.Fprintf(&body, "\treturn m.%sFunc(%s)\n", m.Name, m.CallArgs)
+			fmt.Fprintf(&body, "\treturn %s.%sFunc(%s)\n", recv, m.Name, m.CallArgs)
 		} else {
-			fmt.Fprintf(&body, "\tm.%sFunc(%s)\n", m.Name, m.CallArgs)
+			fmt.Fprintf(&body, "\t%s.%sFunc(%s)\n", recv, m.Name, m.CallArgs)
 		}
 		body.WriteString("}\n")
 	}
@@ -117,6 +165,9 @@ func (h *ExecutePlanHandler) MockFromSource(ctx context.Context, interfaceSource
 			return "", fmt.Errorf("failed to update mock in existing file: %w", mergeErr)
 		}
 		if handled {
+			if valErr := validateGoSource(mockFile, updated); valErr != nil {
+				return "", valErr
+			}
 			if _, err := h.fs.WriteFile(ctx, mockFile, updated); err != nil {
 				return "", fmt.Errorf("failed to write mock file: %w", err)
 			}
@@ -151,6 +202,9 @@ func (h *ExecutePlanHandler) MockFromSource(ctx context.Context, interfaceSource
 	}
 	buf.Write(body.Bytes())
 
+	if valErr := validateGoSource(mockFile, buf.Bytes()); valErr != nil {
+		return "", valErr
+	}
 	if _, err := h.fs.WriteFile(ctx, mockFile, buf.Bytes()); err != nil {
 		return "", fmt.Errorf("failed to write mock file: %w", err)
 	}
@@ -158,44 +212,76 @@ func (h *ExecutePlanHandler) MockFromSource(ctx context.Context, interfaceSource
 }
 
 // extractInterfaceMethods extracts method info from an interface AST node.
-// Embedded interfaces (unnamed fields) are skipped.
-func extractInterfaceMethods(src []byte, fset *token.FileSet, iface *ast.InterfaceType) []astMethod {
+// Embedded interfaces (unnamed fields) cannot be expanded from raw source
+// alone and are reported as an explicit error instead of being silently
+// skipped (which produced a mock missing methods and a broken assertion).
+func extractInterfaceMethods(src []byte, fset *token.FileSet, iface *ast.InterfaceType) ([]astMethod, error) {
 	var methods []astMethod
 	if iface.Methods == nil {
-		return methods
+		return methods, nil
 	}
 
 	for _, field := range iface.Methods.List {
-		// Skip embedded interfaces (no names)
 		if len(field.Names) == 0 {
-			continue
+			return nil, fmt.Errorf("embedded interface %q is not supported by mock_from_source; list its methods explicitly or use Mock with a resolvable interface", nodeSource(src, fset, field.Type))
 		}
 		ft, ok := field.Type.(*ast.FuncType)
 		if !ok {
-			continue
+			return nil, fmt.Errorf("unsupported interface element for %q: expected method signature", field.Names[0].Name)
 		}
-		name := field.Names[0].Name
-		paramsSrc, callArgs := extractParams(src, fset, ft)
-		resultsSrc := extractResults(src, fset, ft)
-		methods = append(methods, astMethod{
-			Name:       name,
-			ParamsSrc:  paramsSrc,
-			ResultsSrc: resultsSrc,
-			CallArgs:   callArgs,
-		})
+		for _, ident := range field.Names {
+			paramsSrc, callArgs, paramNames := extractParams(src, fset, ft)
+			resultsSrc := extractResults(src, fset, ft)
+			resultNames := collectFieldNames(ft.Results)
+			methods = append(methods, astMethod{
+				Name:        ident.Name,
+				ParamsSrc:   paramsSrc,
+				ResultsSrc:  resultsSrc,
+				CallArgs:    callArgs,
+				ParamNames:  paramNames,
+				ResultNames: resultNames,
+			})
+		}
 	}
-	return methods
+	return methods, nil
 }
 
-// extractParams returns the formatted parameter list "(p type, ...)" and call args "p, ...".
-func extractParams(src []byte, fset *token.FileSet, ft *ast.FuncType) (string, string) {
+// extractParams returns the formatted parameter list "(p type, ...)", call
+// args "p, ...", and the sanitized parameter names. Blank identifiers (`_`)
+// and generated names that collide with named parameters/results are renamed
+// to fresh positional pN names so the generated mock compiles and forwards
+// every argument.
+func extractParams(src []byte, fset *token.FileSet, ft *ast.FuncType) (string, string, []string) {
 	if ft.Params == nil || len(ft.Params.List) == 0 {
-		return "()", ""
+		return "()", "", nil
+	}
+
+	used := map[string]bool{}
+	for _, n := range collectFieldNames(ft.Params) {
+		if n != "" && n != "_" {
+			used[n] = true
+		}
+	}
+	for _, n := range collectFieldNames(ft.Results) {
+		if n != "" && n != "_" {
+			used[n] = true
+		}
+	}
+	next := 0
+	fresh := func() string {
+		for {
+			name := fmt.Sprintf("p%d", next)
+			next++
+			if !used[name] {
+				used[name] = true
+				return name
+			}
+		}
 	}
 
 	var paramParts []string
 	var argParts []string
-	unnamed := 0
+	var paramNames []string
 
 	for i, field := range ft.Params.List {
 		typeSrc := nodeSource(src, fset, field.Type)
@@ -206,33 +292,38 @@ func extractParams(src []byte, fset *token.FileSet, ft *ast.FuncType) (string, s
 			typeSrc = strings.TrimPrefix(typeSrc, "...")
 		}
 
-		if len(field.Names) == 0 {
-			// Unnamed parameter
-			name := fmt.Sprintf("p%d", unnamed)
-			unnamed++
+		names := field.Names
+		if len(names) == 0 {
+			name := fresh()
+			paramNames = append(paramNames, name)
 			if isVariadic {
-				// variadic: type is "[]T" in source as "...T"
 				paramParts = append(paramParts, fmt.Sprintf("%s ...%s", name, typeSrc))
 				argParts = append(argParts, name+"...")
 			} else {
 				paramParts = append(paramParts, fmt.Sprintf("%s %s", name, typeSrc))
 				argParts = append(argParts, name)
 			}
-		} else {
-			for _, ident := range field.Names {
-				name := ident.Name
-				if isVariadic {
-					paramParts = append(paramParts, fmt.Sprintf("%s ...%s", name, typeSrc))
-					argParts = append(argParts, name+"...")
-				} else {
-					paramParts = append(paramParts, fmt.Sprintf("%s %s", name, typeSrc))
-					argParts = append(argParts, name)
-				}
+			continue
+		}
+		for _, ident := range names {
+			name := ident.Name
+			if name == "" || name == "_" {
+				name = fresh()
+			} else {
+				used[name] = true
+			}
+			paramNames = append(paramNames, name)
+			if isVariadic {
+				paramParts = append(paramParts, fmt.Sprintf("%s ...%s", name, typeSrc))
+				argParts = append(argParts, name+"...")
+			} else {
+				paramParts = append(paramParts, fmt.Sprintf("%s %s", name, typeSrc))
+				argParts = append(argParts, name)
 			}
 		}
 	}
 
-	return "(" + strings.Join(paramParts, ", ") + ")", strings.Join(argParts, ", ")
+	return "(" + strings.Join(paramParts, ", ") + ")", strings.Join(argParts, ", "), paramNames
 }
 
 // isVariadicField reports whether the field at index i is a variadic parameter.
@@ -424,7 +515,7 @@ func mergeImports(src []byte, filename string, toAdd map[string]string) ([]byte,
 	fset := token.NewFileSet()
 	f, err := parser.ParseFile(fset, filename, src, parser.ParseComments)
 	if err != nil {
-		return src, nil
+		return nil, fmt.Errorf("parse %s for import merge: %w", filename, err)
 	}
 
 	existing := map[string]bool{}

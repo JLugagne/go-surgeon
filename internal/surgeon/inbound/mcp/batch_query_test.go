@@ -171,7 +171,7 @@ func TestBatchQuery_TooManyRejected(t *testing.T) {
 	cs := setupTest(t, &mockCommands{}, &mockQueries{})
 
 	items := make([]map[string]any, 0, 11)
-	for i := 0; i < 11; i++ {
+	for range 11 {
 		items = append(items, map[string]any{"op": "symbol", "query": "X"})
 	}
 	result := callTool(t, cs, "batch_query", map[string]any{"queries": items})

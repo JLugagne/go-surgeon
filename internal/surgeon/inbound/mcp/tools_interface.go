@@ -3,6 +3,7 @@ package mcp
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/JLugagne/go-surgeon/internal/surgeon/domain"
 	"github.com/JLugagne/go-surgeon/internal/surgeon/domain/service"
@@ -45,37 +46,43 @@ func registerInterfaceTools(s *mcp.Server, commands service.SurgeonCommands) {
 		// Action discriminator validation.
 		switch in.Action {
 		case "":
-			return errorResultWithCode("ERROR (interface): action is required: add, update, or delete", nil), nil, nil
+			return invalidArgumentResult("ERROR (interface): action is required: add, update, or delete"), nil, nil
 		case "add", "update", "delete":
 			// ok
 		default:
-			return errorResultWithCode(fmt.Sprintf("ERROR (interface): unknown action %q — must be one of: add, update, delete", in.Action), nil), nil, nil
+			return invalidArgumentResult(fmt.Sprintf("ERROR (interface): unknown action %q — must be one of: add, update, delete", in.Action)), nil, nil
 		}
 
 		// Cross-field validation (action-scoped).
 		if in.DeleteMock && in.Action != "delete" {
-			return errorResultWithCode(fmt.Sprintf("ERROR (interface): delete_mock is only valid with action=delete (got action=%q)", in.Action), nil), nil, nil
+			return invalidArgumentResult(fmt.Sprintf("ERROR (interface): delete_mock is only valid with action=delete (got action=%q)", in.Action)), nil, nil
 		}
 		if in.DeleteMock && (in.MockFile == "" || in.MockName == "") {
-			return errorResultWithCode("ERROR (interface): delete_mock=true requires both mock_file and mock_name", nil), nil, nil
+			return invalidArgumentResult("ERROR (interface): delete_mock=true requires both mock_file and mock_name"), nil, nil
+		}
+		if (in.Action == "update" || in.Action == "delete") && strings.TrimSpace(in.Identifier) == "" {
+			return invalidArgumentResult(fmt.Sprintf("ERROR (interface): identifier is required for action=%s", in.Action)), nil, nil
+		}
+		if (in.MockFile == "") != (in.MockName == "") {
+			return invalidArgumentResult("ERROR (interface): mock_file and mock_name must be both set or both omitted"), nil, nil
 		}
 		if in.StripDoc && in.Action != "update" {
-			return errorResultWithCode(fmt.Sprintf("ERROR (interface): strip_doc is only valid with action=update (got action=%q)", in.Action), nil), nil, nil
+			return invalidArgumentResult(fmt.Sprintf("ERROR (interface): strip_doc is only valid with action=update (got action=%q)", in.Action)), nil, nil
 		}
 		if in.Doc != "" && in.Action != "update" {
-			return errorResultWithCode(fmt.Sprintf("ERROR (interface): doc is only valid with action=update (got action=%q)", in.Action), nil), nil, nil
+			return invalidArgumentResult(fmt.Sprintf("ERROR (interface): doc is only valid with action=update (got action=%q)", in.Action)), nil, nil
 		}
 		if in.Action == "add" && in.Content == "" {
-			return errorResultWithCode("ERROR (interface): content is required for action=add", nil), nil, nil
+			return invalidArgumentResult("ERROR (interface): content is required for action=add"), nil, nil
 		}
 		if in.Action == "update" && in.Content == "" && in.Doc == "" && !in.StripDoc {
-			return errorResultWithCode("ERROR (interface): action=update requires at least one of content, doc, or strip_doc=true", nil), nil, nil
+			return invalidArgumentResult("ERROR (interface): action=update requires at least one of content, doc, or strip_doc=true"), nil, nil
 		}
 
 		if errResult := validateGoFile(in.File); errResult != nil {
 			return errResult, nil, nil
 		}
-		if in.Action == "delete" && in.MockFile != "" {
+		if in.MockFile != "" {
 			if errResult := validateGoFile(in.MockFile); errResult != nil {
 				return errResult, nil, nil
 			}

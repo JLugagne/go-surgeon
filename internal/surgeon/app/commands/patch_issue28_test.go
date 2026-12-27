@@ -146,8 +146,8 @@ func F() {
 		assert.Contains(t, content, "db.Connect()", "replacement should be present")
 		assert.NotContains(t, content, "wait_for_db_connection_timeout()", "original match should be gone")
 		// Check that indentation is preserved
-		lines := strings.Split(content, "\n")
-		for _, line := range lines {
+		lines := strings.SplitSeq(content, "\n")
+		for line := range lines {
 			if strings.Contains(line, "db.Connect()") {
 				assert.True(t, strings.HasPrefix(line, "\t"), "replacement line should have tab indentation, got: %q", line)
 			}

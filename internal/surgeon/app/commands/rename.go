@@ -166,8 +166,9 @@ func (h *ExecutePlanHandler) Rename(ctx context.Context, req domain.RenameReques
 	// the whole batch has passed validation (all-or-nothing at the
 	// validation level).
 	type pendingWrite struct {
-		file    string
-		content []byte
+		file     string
+		content  []byte
+		original []byte
 	}
 	pending := make([]pendingWrite, 0, len(files))
 	for _, file := range files {
@@ -195,14 +196,27 @@ func (h *ExecutePlanHandler) Rename(ctx context.Context, req domain.RenameReques
 			}
 			working = append(working[:l.Offset], append([]byte(req.NewName), working[l.EndOffset:]...)...)
 		}
-		pending = append(pending, pendingWrite{file: file, content: working})
+		if valErr := validateGoSource(file, working); valErr != nil {
+			return domain.RenameResult{}, valErr
+		}
+		pending = append(pending, pendingWrite{file: file, content: working, original: src})
 		result.FilesModified = append(result.FilesModified, file)
 	}
 
 	if !req.DryRun {
-		for _, pw := range pending {
+		for i, pw := range pending {
 			if _, writeErr := h.fs.WriteFile(ctx, pw.file, pw.content); writeErr != nil {
-				return domain.RenameResult{}, &domain.Error{Code: "WRITE_ERROR", Message: fmt.Sprintf("write %s: %v", pw.file, writeErr), Err: writeErr}
+				var restoreErrs []string
+				for j := i; j >= 0; j-- {
+					if _, rerr := h.fs.WriteFile(ctx, pending[j].file, pending[j].original); rerr != nil {
+						restoreErrs = append(restoreErrs, fmt.Sprintf("%s: %v", pending[j].file, rerr))
+					}
+				}
+				msg := fmt.Sprintf("write %s: %v", pw.file, writeErr)
+				if len(restoreErrs) > 0 {
+					msg += fmt.Sprintf(" (rollback failed for %s)", strings.Join(restoreErrs, "; "))
+				}
+				return domain.RenameResult{}, &domain.Error{Code: "WRITE_ERROR", Message: msg, Err: writeErr}
 			}
 		}
 	}
@@ -562,11 +576,14 @@ func scopeContainsPos(scope *types.Scope, pos token.Pos) bool {
 
 // isValidGoIdent reports whether s is a legal Go identifier: starts
 // with a letter or underscore, followed by letters/digits/underscores.
-// We deliberately don't reject keywords here — the type-checker will,
-// and surfacing that failure with the real context is more informative
-// than a synthetic error.
+// Go keywords are rejected: they are lexically identifiers but cannot be
+// used as names, and rewriting a declaration to a keyword would corrupt the
+// file with invalid Go.
 func isValidGoIdent(s string) bool {
 	if s == "" {
+		return false
+	}
+	if token.Lookup(s).IsKeyword() {
 		return false
 	}
 	for i, r := range s {

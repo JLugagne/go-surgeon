@@ -31,6 +31,16 @@ func newPreviewFS(real filesystem.FileSystem) *previewFS {
 	}
 }
 
+// transactionHandler returns a clone whose filesystem is a fresh isolated
+// preview overlay over h.fs. Used by multi-file operations that must stage
+// all outputs in memory and commit them atomically (interface + mock pairs,
+// bulk patches). Unlike previewHandler it always isolates a new layer, so a
+// failed inner transaction never leaks writes into an outer preview.
+func (h *ExecutePlanHandler) transactionHandler() (*ExecutePlanHandler, *previewFS) {
+	dry := newPreviewFS(h.fs)
+	return h.withFS(dry), dry
+}
+
 func (f *previewFS) ReadFile(ctx context.Context, path string) ([]byte, error) {
 	if f.deleted[path] {
 		return nil, os.ErrNotExist
