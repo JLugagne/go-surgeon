@@ -83,6 +83,7 @@ const (
 	StructPatchOpRetypeField StructPatchOp = "retype_field"
 	StructPatchOpSetTag      StructPatchOp = "set_tag"
 	StructPatchOpSetDoc      StructPatchOp = "set_doc"
+	StructPatchOpAutoTag     StructPatchOp = "auto_tag"
 )
 
 // StructPatch describes one scoped edit on a struct's field list.
@@ -93,6 +94,7 @@ type StructPatch struct {
 	To       string // for rename_field: new field name
 	Type     string // for add_field / retype_field
 	Tag      string // optional for add_field; required for set_tag
+	Format   string // required for auto_tag (e.g. "json", "bson")
 	Doc      string // optional for add_field / set_doc; empty string on set_doc clears the doc
 	Before   string // anchor: insert before this field (add_field only)
 	After    string // anchor: insert after this field (add_field only)

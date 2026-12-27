@@ -26,12 +26,10 @@ func TestLoader_ConcurrentCacheHits(t *testing.T) {
 	require.NoError(t, err)
 
 	var wg sync.WaitGroup
-	for i := 0; i < 4; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range 4 {
+		wg.Go(func() {
 			_, _ = l.Load(ctx, dir, false)
-		}()
+		})
 	}
 	wg.Wait()
 	require.GreaterOrEqual(t, l.Hits(), int64(1))

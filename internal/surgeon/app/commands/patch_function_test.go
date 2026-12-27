@@ -515,7 +515,7 @@ func Process() {
 		require.NoError(t, err)
 		content := getFile(fs, "f.go")
 		// Both the inserted line and doWork() should start with a tab
-		for _, line := range strings.Split(content, "\n") {
+		for line := range strings.SplitSeq(content, "\n") {
 			if strings.Contains(line, `log.Println("x")`) {
 				assert.True(t, strings.HasPrefix(line, "\t"), "inserted line should be tab-indented, got: %q", line)
 			}
@@ -552,7 +552,7 @@ func Process() {
 		})
 		require.NoError(t, err)
 		content := getFile(fs, "f.go")
-		for _, line := range strings.Split(content, "\n") {
+		for line := range strings.SplitSeq(content, "\n") {
 			if strings.Contains(line, `log.Println("y")`) {
 				assert.True(t, strings.HasPrefix(line, "\t"), "inserted line should be tab-indented, got: %q", line)
 			}
@@ -682,7 +682,7 @@ func F() error {
 		})
 		require.NoError(t, err)
 		content := getFile(fs, "f.go")
-		for _, line := range strings.Split(content, "\n") {
+		for line := range strings.SplitSeq(content, "\n") {
 			if strings.Contains(line, "if err :=") {
 				assert.True(t, strings.HasPrefix(line, "\t"), "wrapped line should be tab-indented, got: %q", line)
 			}
@@ -1069,7 +1069,7 @@ func F() { x := 1 }
 		// Build a body with many newlines so `.` matches explosively.
 		var sb strings.Builder
 		sb.WriteString("package p\nfunc Big() {\n")
-		for i := 0; i < 2000; i++ {
+		for range 2000 {
 			sb.WriteString("\ta := 1\n")
 		}
 		sb.WriteString("}\n")
@@ -1145,7 +1145,7 @@ func F() { x := 1 }
 		h, fs := newPatchHandler()
 		var sb strings.Builder
 		sb.WriteString("package p\nfunc Big() {\n")
-		for i := 0; i < 30; i++ {
+		for range 30 {
 			sb.WriteString("\tx := 0\n")
 		}
 		sb.WriteString("}\n")
@@ -1306,7 +1306,7 @@ func F() {
 		h, fs := newPatchHandler()
 		var body strings.Builder
 		body.WriteString("package p\n\nfunc F() {\n")
-		for i := 0; i < 10; i++ {
+		for i := range 10 {
 			fmt.Fprintf(&body, "\tdoThing(%d)\n", i)
 		}
 		body.WriteString("}\n")

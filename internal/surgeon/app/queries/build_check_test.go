@@ -161,9 +161,9 @@ func TestBuildCheck_AffectedByLeafPackageBuildsOnlyOwner(t *testing.T) {
 	// "leaf" imports nothing from the module and is imported by nothing.
 	// rev-dep closure is just leaf itself.
 	writeGoModule(t, dir, map[string]string{
-		"leaf/leaf.go":     "package leaf\n\nfunc Zero() int { return 0 }\n",
-		"other/other.go":   "package other\n\nfunc One() int { return 1 }\n",
-		"consumer/use.go":  "package consumer\n\nimport \"example.com/buildcheck/other\"\n\nfunc Use() int { return other.One() }\n",
+		"leaf/leaf.go":    "package leaf\n\nfunc Zero() int { return 0 }\n",
+		"other/other.go":  "package other\n\nfunc One() int { return 1 }\n",
+		"consumer/use.go": "package consumer\n\nimport \"example.com/buildcheck/other\"\n\nfunc Use() int { return other.One() }\n",
 	})
 
 	runInDir(t, dir, func() {
@@ -181,10 +181,10 @@ func TestBuildCheck_AffectedByIncludesReverseDeps(t *testing.T) {
 	dir := t.TempDir()
 	// shared <- midA, midB; midA <- top. Editing shared must rebuild all four.
 	writeGoModule(t, dir, map[string]string{
-		"shared/s.go": "package shared\n\nfunc V() int { return 42 }\n",
-		"midA/a.go":   "package midA\n\nimport \"example.com/buildcheck/shared\"\n\nfunc A() int { return shared.V() }\n",
-		"midB/b.go":   "package midB\n\nimport \"example.com/buildcheck/shared\"\n\nfunc B() int { return shared.V() }\n",
-		"top/t.go":    "package top\n\nimport \"example.com/buildcheck/midA\"\n\nfunc T() int { return midA.A() }\n",
+		"shared/s.go":    "package shared\n\nfunc V() int { return 42 }\n",
+		"midA/a.go":      "package midA\n\nimport \"example.com/buildcheck/shared\"\n\nfunc A() int { return shared.V() }\n",
+		"midB/b.go":      "package midB\n\nimport \"example.com/buildcheck/shared\"\n\nfunc B() int { return shared.V() }\n",
+		"top/t.go":       "package top\n\nimport \"example.com/buildcheck/midA\"\n\nfunc T() int { return midA.A() }\n",
 		"unrelated/u.go": "package unrelated\n\nfunc U() int { return 7 }\n",
 	})
 

@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"go/ast"
-	"go/parser"
 	"go/token"
 	"os"
 	"path/filepath"
@@ -24,6 +23,9 @@ import (
 //   - TokenBudget: when set, output is progressively truncated to fit within the approximate
 //     token count (see truncateToTokenBudget).
 func (h *SurgeonQueriesHandler) Graph(ctx context.Context, opts domain.GraphOptions) ([]domain.GraphPackage, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	var resolvedModule *ModuleInfo
 	if opts.Module != "" {
 		info, err := h.resolver.Resolve(ctx, opts.Module)
@@ -44,7 +46,11 @@ func (h *SurgeonQueriesHandler) Graph(ctx context.Context, opts domain.GraphOpti
 		}
 	}
 
-	dir := opts.Dir
+	dir := h.anchorPath(opts.Dir)
+	focus := opts.Focus
+	if focus != "" {
+		focus = h.anchorPath(focus)
+	}
 	symbols := opts.Symbols
 	summary := opts.Summary
 	deps := opts.Deps
@@ -101,7 +107,13 @@ func (h *SurgeonQueriesHandler) Graph(ctx context.Context, opts domain.GraphOpti
 	}
 	if !symbols || recursive {
 		err := filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
+			if cerr := ctx.Err(); cerr != nil {
+				return cerr
+			}
 			if err != nil {
+				if path == dir {
+					return err
+				}
 				// Skip an unreadable file or directory instead of aborting the
 				// whole walk. Returning SkipDir on a directory (Walk already
 				// won't descend into one it couldn't read) lets the overview
@@ -153,14 +165,18 @@ func (h *SurgeonQueriesHandler) Graph(ctx context.Context, opts domain.GraphOpti
 
 	// When --focus is set, determine which packages get full detail.
 	isFocused := func(pkgPath string) bool {
-		if opts.Focus == "" {
+		if focus == "" {
 			return true // no focus means all packages get full detail
 		}
-		return pkgPath == opts.Focus || strings.HasPrefix(pkgPath, opts.Focus+"/")
+		return pkgPath == focus || strings.HasPrefix(pkgPath, focus+"/")
 	}
 
 	var packages []domain.GraphPackage
+	parseLookup := newParsedFileMemo(h, ctx)
 	for _, pkgPath := range pkgPaths {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		pkg := domain.GraphPackage{Path: pkgPath}
 
 		files := packageFiles[pkgPath]
@@ -169,17 +185,17 @@ func (h *SurgeonQueriesHandler) Graph(ctx context.Context, opts domain.GraphOpti
 		focused := isFocused(pkgPath)
 
 		if summary && focused {
-			pkg.Summary = h.extractPackageSummary(ctx, files)
+			pkg.Summary = extractPackageSummaryWith(files, parseLookup)
 		}
 
 		if deps && focused {
-			pkg.Deps = h.extractPackageDeps(ctx, files, modulePath)
+			pkg.Deps = extractPackageDepsWith(files, modulePath, parseLookup)
 		}
 
 		if symbols && focused {
 			for _, filePath := range files {
 				includeUnexported := tests && isTestFile(filepath.Base(filePath))
-				gf, err := h.extractGraphSymbols(ctx, filePath, includeUnexported)
+				parsed, err := parseLookup(filePath)
 				if err != nil {
 					pkg.Files = append(pkg.Files, domain.GraphFile{
 						Path:    filePath,
@@ -187,8 +203,12 @@ func (h *SurgeonQueriesHandler) Graph(ctx context.Context, opts domain.GraphOpti
 					})
 					continue
 				}
-				if len(gf.Symbols) > 0 {
-					pkg.Files = append(pkg.Files, gf)
+				symbols := graphSymbolsFromParsed(parsed, includeUnexported)
+				if len(symbols) > 0 {
+					pkg.Files = append(pkg.Files, domain.GraphFile{
+						Path:    filePath,
+						Symbols: symbols,
+					})
 				}
 			}
 		}
@@ -221,18 +241,11 @@ func (h *SurgeonQueriesHandler) Graph(ctx context.Context, opts domain.GraphOpti
 	return packages, nil
 }
 
-func (h *SurgeonQueriesHandler) extractGraphSymbols(ctx context.Context, path string, includeUnexported bool) (domain.GraphFile, error) {
-	src, err := h.fs.ReadFile(ctx, path)
-	if err != nil {
-		return domain.GraphFile{}, err
+func graphSymbolsFromParsed(parsed *parsedFile, includeUnexported bool) []string {
+	if parsed == nil || parsed.file == nil {
+		return nil
 	}
-
-	fset := token.NewFileSet()
-	f, err := parser.ParseFile(fset, path, src, parser.ParseComments)
-	if err != nil {
-		return domain.GraphFile{}, err
-	}
-
+	src, fset, f := parsed.src, parsed.fset, parsed.file
 	var symbols []string
 
 	for _, decl := range f.Decls {
@@ -264,11 +277,7 @@ func (h *SurgeonQueriesHandler) extractGraphSymbols(ctx context.Context, path st
 			}
 		}
 	}
-
-	return domain.GraphFile{
-		Path:    path,
-		Symbols: symbols,
-	}, nil
+	return symbols
 }
 
 func formatFuncSig(src []byte, fset *token.FileSet, fn *ast.FuncDecl) string {
@@ -346,14 +355,10 @@ func nodeSource(src []byte, fset *token.FileSet, node ast.Node) string {
 	return string(src[start:end])
 }
 
-// extractPackageSummary parses the package doc comment from the best candidate file
-// (doc.go if present, otherwise first non-test file alphabetically) and returns the first line
-// with the "Package <name>" prefix stripped.
-func (h *SurgeonQueriesHandler) extractPackageSummary(ctx context.Context, files []string) string {
+func selectSummaryTarget(files []string) string {
 	if len(files) == 0 {
 		return ""
 	}
-
 	// files are already sorted; prefer doc.go, skip test files.
 	target := ""
 	for _, f := range files {
@@ -361,34 +366,21 @@ func (h *SurgeonQueriesHandler) extractPackageSummary(ctx context.Context, files
 			continue
 		}
 		if filepath.Base(f) == "doc.go" {
-			target = f
-			break
+			return f
 		}
 		if target == "" {
 			target = f
 		}
 	}
-	if target == "" {
-		return "" // only test files in package
-	}
+	return target
+}
 
-	src, err := h.fs.ReadFile(ctx, target)
-	if err != nil {
+func packageSummaryFromParsed(parsed *parsedFile) string {
+	if parsed == nil || parsed.file == nil || parsed.file.Doc == nil {
 		return ""
 	}
-
-	fset := token.NewFileSet()
-	f, err := parser.ParseFile(fset, target, src, parser.PackageClauseOnly|parser.ParseComments)
-	if err != nil {
-		return ""
-	}
-
-	if f.Doc == nil {
-		return ""
-	}
-
 	// f.Doc.Text() returns comment text without markers, trimmed of leading/trailing whitespace per line.
-	text := strings.TrimSpace(f.Doc.Text())
+	text := strings.TrimSpace(parsed.file.Doc.Text())
 	// Take only the first line.
 	if idx := strings.IndexByte(text, '\n'); idx >= 0 {
 		text = text[:idx]
@@ -399,9 +391,9 @@ func (h *SurgeonQueriesHandler) extractPackageSummary(ctx context.Context, files
 	lower := strings.ToLower(text)
 	if strings.HasPrefix(lower, "package ") {
 		rest := text[len("package "):]
-		idx := strings.IndexByte(rest, ' ')
-		if idx >= 0 {
-			return strings.TrimSpace(rest[idx+1:])
+		_, after, ok := strings.Cut(rest, " ")
+		if ok {
+			return strings.TrimSpace(after)
 		}
 		return ""
 	}
@@ -409,9 +401,19 @@ func (h *SurgeonQueriesHandler) extractPackageSummary(ctx context.Context, files
 	return text
 }
 
-// extractPackageDeps parses import statements from all non-test files in the package and returns
-// the subset that belong to the project module, shortened to paths relative to the module root.
-func (h *SurgeonQueriesHandler) extractPackageDeps(ctx context.Context, files []string, modulePath string) []string {
+func extractPackageSummaryWith(files []string, lookup parsedFileLookup) string {
+	target := selectSummaryTarget(files)
+	if target == "" {
+		return "" // only test files in package
+	}
+	parsed, err := lookup(target)
+	if err != nil {
+		return ""
+	}
+	return packageSummaryFromParsed(parsed)
+}
+
+func extractPackageDepsWith(files []string, modulePath string, lookup parsedFileLookup) []string {
 	if modulePath == "" {
 		return nil
 	}
@@ -423,18 +425,12 @@ func (h *SurgeonQueriesHandler) extractPackageDeps(ctx context.Context, files []
 			continue
 		}
 
-		src, err := h.fs.ReadFile(ctx, filePath)
+		parsed, err := lookup(filePath)
 		if err != nil {
 			continue
 		}
 
-		fset := token.NewFileSet()
-		f, err := parser.ParseFile(fset, filePath, src, parser.ImportsOnly)
-		if err != nil {
-			continue
-		}
-
-		for _, imp := range f.Imports {
+		for _, imp := range parsed.file.Imports {
 			importPath := strings.Trim(imp.Path.Value, `"`)
 			prefix := modulePath + "/"
 			if strings.HasPrefix(importPath, prefix) {
@@ -461,7 +457,7 @@ func findModulePath(startDir string) (string, error) {
 	for {
 		data, err := os.ReadFile(filepath.Join(dir, "go.mod"))
 		if err == nil {
-			for _, line := range strings.Split(string(data), "\n") {
+			for line := range strings.SplitSeq(string(data), "\n") {
 				line = strings.TrimSpace(line)
 				if strings.HasPrefix(line, "module ") {
 					return strings.TrimSpace(line[len("module "):]), nil
@@ -476,24 +472,62 @@ func findModulePath(startDir string) (string, error) {
 	}
 }
 
+// packageCharLen returns the approximate rendered character length of one
+// graph package, matching estimateTokens' accounting.
+func packageCharLen(pkg domain.GraphPackage) int {
+	total := len(pkg.Path) + len(pkg.Summary)
+	for _, dep := range pkg.Deps {
+		total += len(dep) + 2 // separator
+	}
+	for _, file := range pkg.Files {
+		total += len(file.Path)
+		for _, sym := range file.Symbols {
+			total += len(sym)
+		}
+	}
+	return total
+}
+
+// estimateChars returns the total rendered character count of packages.
+func estimateChars(packages []domain.GraphPackage) int {
+	total := 0
+	for _, pkg := range packages {
+		total += packageCharLen(pkg)
+	}
+	return total
+}
+
 // estimateTokens approximates the token count of the graph output.
 // Uses the rough heuristic of 1 token ≈ 4 characters for code/English.
 func estimateTokens(packages []domain.GraphPackage) int {
-	total := 0
-	for _, pkg := range packages {
-		total += len(pkg.Path)
-		total += len(pkg.Summary)
-		for _, dep := range pkg.Deps {
-			total += len(dep) + 2 // separator
-		}
-		for _, file := range pkg.Files {
-			total += len(file.Path)
-			for _, sym := range file.Symbols {
-				total += len(sym)
-			}
-		}
+	return estimateChars(packages) / 4
+}
+
+// truncationMarkerPath renders the truncation notice text, or "" when no
+// content-bearing item was omitted.
+func truncationMarkerPath(packagesOmitted, filesOmitted, symbolFilesStripped, budget int) string {
+	var parts []string
+	if packagesOmitted > 0 {
+		parts = append(parts, fmt.Sprintf("%d package(s)", packagesOmitted))
 	}
-	return total / 4
+	if filesOmitted > 0 {
+		parts = append(parts, fmt.Sprintf("file lists (%d file(s))", filesOmitted))
+	} else if symbolFilesStripped > 0 {
+		parts = append(parts, fmt.Sprintf("symbols from %d file(s)", symbolFilesStripped))
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("(truncated to fit token_budget=%d: omitted %s — raise token_budget for full detail)",
+		budget, strings.Join(parts, ", "))
+}
+
+func tokensWithMarker(packages []domain.GraphPackage, packagesOmitted, filesOmitted, symbolFilesStripped, budget int) int {
+	chars := estimateChars(packages)
+	if marker := truncationMarkerPath(packagesOmitted, filesOmitted, symbolFilesStripped, budget); marker != "" {
+		chars += len(marker)
+	}
+	return chars / 4
 }
 
 // truncateToTokenBudget progressively reduces graph detail to fit within
@@ -506,6 +540,7 @@ func estimateTokens(packages []domain.GraphPackage) int {
 //
 // Whenever a content-losing level (symbols, files or packages dropped) fires, a
 // trailing marker package is appended so callers never lose content silently.
+// Marker cost is included in the budget accounting whenever it fits.
 func truncateToTokenBudget(packages []domain.GraphPackage, budget int) []domain.GraphPackage {
 	if estimateTokens(packages) <= budget {
 		return packages
@@ -537,7 +572,7 @@ func truncateToTokenBudget(packages []domain.GraphPackage, budget int) []domain.
 			packages[i].Files[j].Symbols = nil
 		}
 	}
-	if estimateTokens(packages) <= budget {
+	if tokensWithMarker(packages, 0, 0, symbolFilesStripped, budget) <= budget {
 		return withTruncationMarker(packages, 0, 0, symbolFilesStripped, budget)
 	}
 
@@ -547,14 +582,22 @@ func truncateToTokenBudget(packages []domain.GraphPackage, budget int) []domain.
 		filesOmitted += len(packages[i].Files)
 		packages[i].Files = nil
 	}
-	if estimateTokens(packages) <= budget {
+	if tokensWithMarker(packages, 0, filesOmitted, symbolFilesStripped, budget) <= budget {
 		return withTruncationMarker(packages, 0, filesOmitted, symbolFilesStripped, budget)
 	}
 
-	// Level 5: truncate package list.
+	// Level 5: truncate package list incrementally, accounting for the cost
+	// of the marker as we shrink the list.
+	remainingChars := estimateChars(packages)
 	packagesOmitted := 0
-	for len(packages) > 1 && estimateTokens(packages) > budget {
-		packages = packages[:len(packages)-1]
+	for len(packages) > 0 {
+		markerChars := len(truncationMarkerPath(packagesOmitted, filesOmitted, symbolFilesStripped, budget))
+		if markerChars > 0 && (remainingChars+markerChars)/4 <= budget {
+			break
+		}
+		last := len(packages) - 1
+		remainingChars -= packageCharLen(packages[last])
+		packages = packages[:last]
 		packagesOmitted++
 	}
 	return withTruncationMarker(packages, packagesOmitted, filesOmitted, symbolFilesStripped, budget)
@@ -565,21 +608,9 @@ func truncateToTokenBudget(packages []domain.GraphPackage, budget int) []domain.
 // list unchanged when nothing content-bearing was omitted. The marker rides in
 // the Path field, the same channel the module header already uses.
 func withTruncationMarker(packages []domain.GraphPackage, packagesOmitted, filesOmitted, symbolFilesStripped, budget int) []domain.GraphPackage {
-	var parts []string
-	if packagesOmitted > 0 {
-		parts = append(parts, fmt.Sprintf("%d package(s)", packagesOmitted))
-	}
-	if filesOmitted > 0 {
-		parts = append(parts, fmt.Sprintf("file lists (%d file(s))", filesOmitted))
-	} else if symbolFilesStripped > 0 {
-		parts = append(parts, fmt.Sprintf("symbols from %d file(s)", symbolFilesStripped))
-	}
-	if len(parts) == 0 {
+	path := truncationMarkerPath(packagesOmitted, filesOmitted, symbolFilesStripped, budget)
+	if path == "" {
 		return packages
 	}
-	marker := domain.GraphPackage{
-		Path: fmt.Sprintf("(truncated to fit token_budget=%d: omitted %s — raise token_budget for full detail)",
-			budget, strings.Join(parts, ", ")),
-	}
-	return append(packages, marker)
+	return append(packages, domain.GraphPackage{Path: path})
 }

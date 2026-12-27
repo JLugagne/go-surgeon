@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -16,9 +17,10 @@ import (
 )
 
 const (
-	upgradeRepoOwner = "JLugagne"
-	upgradeRepoName  = "go-surgeon"
-	upgradeBinary    = "go-surgeon"
+	upgradeRepoOwner        = "JLugagne"
+	upgradeRepoName         = "go-surgeon"
+	upgradeBinary           = "go-surgeon"
+	maxUpgradeDownloadBytes = 100 << 20
 )
 
 // NewUpgradeCommand builds the `upgrade` command. It replaces the running
@@ -129,12 +131,13 @@ func runPinnedUpgrade(ctx context.Context, currentVersion, targetVer string, che
 // pinnedSource is a goselfupdate.Source that resolves one exact release tag
 // instead of the latest one. It backs `upgrade --version`.
 type pinnedSource struct {
-	owner   string
-	repo    string
-	tag     string
-	apiBase string
-	token   string
-	client  *http.Client
+	owner            string
+	repo             string
+	tag              string
+	apiBase          string
+	token            string
+	client           *http.Client
+	maxDownloadBytes int64
 
 	loaded  bool
 	release goselfupdate.Release
@@ -150,12 +153,13 @@ func newPinnedSource(owner, repo, tag string) (*pinnedSource, error) {
 		base = "https://api.github.com"
 	}
 	return &pinnedSource{
-		owner:   owner,
-		repo:    repo,
-		tag:     tag,
-		apiBase: strings.TrimRight(base, "/"),
-		token:   firstNonEmpty(os.Getenv("GITHUB_TOKEN"), os.Getenv("GH_TOKEN")),
-		client:  &http.Client{Timeout: 60 * time.Second},
+		owner:            owner,
+		repo:             repo,
+		tag:              tag,
+		apiBase:          strings.TrimRight(base, "/"),
+		token:            firstNonEmpty(os.Getenv("GITHUB_TOKEN"), os.Getenv("GH_TOKEN")),
+		client:           &http.Client{Timeout: 60 * time.Second},
+		maxDownloadBytes: maxUpgradeDownloadBytes,
 	}, nil
 }
 
@@ -204,14 +208,23 @@ func (s *pinnedSource) releaseByTag(ctx context.Context, tag string) (goselfupda
 	return release, nil
 }
 
-// Download implements goselfupdate.Source.
+// Download implements goselfupdate.Source. It bounds the response size and
+// only sends the bearer token to the configured API host (or github.com) so
+// a release payload cannot redirect the token to an arbitrary host.
 func (s *pinnedSource) Download(ctx context.Context, asset goselfupdate.Asset) ([]byte, error) {
+	limit := s.maxDownloadBytes
+	if limit <= 0 {
+		limit = maxUpgradeDownloadBytes
+	}
+	if asset.Size > limit {
+		return nil, fmt.Errorf("download %s: asset size %d exceeds maximum of %d bytes", asset.Name, asset.Size, limit)
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, asset.URL, nil)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Accept", "application/octet-stream")
-	if s.token != "" {
+	if s.token != "" && trustedDownloadHost(s.apiBase, asset.URL) {
 		req.Header.Set("Authorization", "Bearer "+s.token)
 	}
 	resp, err := s.client.Do(req)
@@ -222,7 +235,36 @@ func (s *pinnedSource) Download(ctx context.Context, asset goselfupdate.Asset) (
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("download %s: %s", asset.Name, resp.Status)
 	}
-	return io.ReadAll(resp.Body)
+	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if err != nil {
+		return nil, fmt.Errorf("download %s: %w", asset.Name, err)
+	}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("download %s: response exceeds maximum of %d bytes", asset.Name, limit)
+	}
+	return data, nil
+}
+
+// trustedDownloadHost reports whether assetURL shares a host with the
+// configured GitHub API base or points at github.com.
+func trustedDownloadHost(apiBase, assetURL string) bool {
+	asset, err := url.Parse(assetURL)
+	if err != nil || asset.Host == "" {
+		return false
+	}
+	switch asset.Scheme {
+	case "http", "https":
+	default:
+		return false
+	}
+	if strings.EqualFold(asset.Host, "github.com") {
+		return true
+	}
+	base, err := url.Parse(apiBase)
+	if err != nil || base.Host == "" {
+		return false
+	}
+	return strings.EqualFold(asset.Host, base.Host)
 }
 
 func (s *pinnedSource) getJSON(ctx context.Context, endpoint string, into any) error {

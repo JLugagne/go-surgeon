@@ -36,7 +36,7 @@ func registerReadTool(s *mcp.Server, queries service.SurgeonQueries) {
 		Description: "Read a whole Go file or a line range with line numbers (same numbering as symbol body=true). Use this instead of shelling out to cat/Read for .go files. from_line/to_line bound the range; max_bytes caps the output and appends an explicit truncation notice. Only .go files are accepted.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in readInput) (*mcp.CallToolResult, any, error) {
 		if in.File == "" {
-			return errorResult("read: file is required"), nil, nil
+			return invalidArgumentResult("read: file is required"), nil, nil
 		}
 		res, err := queries.ReadFile(ctx, domain.ReadFileRequest{
 			FilePath: in.File,

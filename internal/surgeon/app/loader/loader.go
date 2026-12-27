@@ -15,10 +15,21 @@ import (
 	"golang.org/x/tools/go/packages"
 )
 
+// loadPackages is a package-level indirection over packages.Load so tests
+// can observe and coordinate concurrent loads without reaching into the
+// go toolchain.
+var loadPackages = packages.Load
+
 // DefaultMode is the packages.Load mode shared by FindReferences,
 // FindDefinition and Rename. Keeping it in one place means cache hits
 // are guaranteed to satisfy every caller — if you add a bit here, you
 // invalidate the cache semantics for all callers equally.
+//
+// NeedDeps is deliberately omitted: with NeedImports, go/packages still
+// type-checks the root packages against export data for their
+// dependencies, without parsing or type-checking the dependency graph
+// from source. The root package payloads are pruned after loading as
+// well (see pruneRootPayloads).
 const DefaultMode = packages.NeedName |
 	packages.NeedFiles |
 	packages.NeedCompiledGoFiles |
@@ -26,8 +37,7 @@ const DefaultMode = packages.NeedName |
 	packages.NeedTypes |
 	packages.NeedSyntax |
 	packages.NeedTypesInfo |
-	packages.NeedModule |
-	packages.NeedDeps
+	packages.NeedModule
 
 // GraphMode is the lightweight packages.Load mode used for structural
 // dependency walks (the affected-packages closure behind build_check and
@@ -74,15 +84,20 @@ type LoadedPackages struct {
 }
 
 // Loader wraps packages.Load with a bounded in-memory cache keyed on
-// (absDir, tests, mode). Entries are invalidated when the nearest ancestor
-// go.mod's mtime changes, or after 5 minutes of inactivity. Stale entries
-// are swept on every load, and each mode evicts its own least-recently-used
-// entry once its cap is reached (maxEntries for full graphs,
-// maxGraphEntries for structural ones), so a long-running process cannot
-// accumulate package graphs without bound.
+// (absDir, tests, mode, tags). Entries are invalidated when go.mod,
+// go.sum, go.work or any root package Go file changes on disk, or after
+// 5 minutes of inactivity. Concurrent cold loads for the same key share
+// one packages.Load, and Invalidate advances a generation so in-flight
+// loads started before it cannot repopulate the cache with stale data.
+// Stale entries are swept on every load, and each mode evicts its own
+// least-recently-used entry once its cap is reached (maxEntries for full
+// graphs, maxGraphEntries for structural ones), so a long-running process
+// cannot accumulate package graphs without bound.
 type Loader struct {
 	mu            sync.Mutex
 	cache         map[cacheKey]*cacheEntry
+	inflight      map[cacheKey]*inflightLoad
+	gen           uint64
 	fullCapacity  int
 	graphCapacity int
 
@@ -96,13 +111,28 @@ type cacheKey struct {
 	absDir string
 	tests  bool
 	mode   LoadMode
+	tags   string
+}
+
+type fileStamp struct {
+	path  string
+	mtime time.Time
+	size  int64
 }
 
 type cacheEntry struct {
-	loaded     *LoadedPackages
-	goModPath  string    // path used to check mtime; "" means no go.mod found
-	goModMTime time.Time // mtime at the time of load
-	lastUsed   time.Time
+	loaded   *LoadedPackages
+	watched  []fileStamp
+	lastUsed time.Time
+}
+
+// inflightLoad coordinates concurrent cold loads for the same cache key so
+// they share a single packages.Load invocation.
+type inflightLoad struct {
+	done   chan struct{}
+	loaded *LoadedPackages
+	err    error
+	gen    uint64
 }
 
 // New returns a fresh Loader with an empty cache.
@@ -116,20 +146,21 @@ func (l *Loader) Hits() int64 { return l.hits.Load() }
 // Misses returns the cumulative number of cache misses. For tests/telemetry.
 func (l *Loader) Misses() int64 { return l.misses.Load() }
 
-// isFresh reports whether the cached entry still reflects the current
-// go.mod. A missing go.mod is treated as "no module boundary to check"
-// — in that case we rely on the TTL alone, matching how go/packages
-// itself behaves in GOPATH-style layouts.
+// isFresh reports whether the cached entry still reflects every watched
+// file: go.mod/go.sum/go.work and the root packages' Go files. Comparing
+// mtime and size catches both in-place edits and rewrites; any stat error
+// (for example a watched go.mod or source file vanishing) invalidates.
 func isFresh(entry *cacheEntry) (bool, error) {
-	if entry.goModPath == "" {
-		return true, nil
+	for _, w := range entry.watched {
+		st, err := os.Stat(w.path)
+		if err != nil {
+			return false, err
+		}
+		if !st.ModTime().Equal(w.mtime) || st.Size() != w.size {
+			return false, nil
+		}
 	}
-	st, err := os.Stat(entry.goModPath)
-	if err != nil {
-		// go.mod vanished since the cache was populated — invalidate.
-		return false, err
-	}
-	return st.ModTime().Equal(entry.goModMTime), nil
+	return true, nil
 }
 
 // goModInfo walks up from absDir looking for the nearest go.mod and
@@ -150,12 +181,99 @@ func goModInfo(absDir string) (string, time.Time) {
 	}
 }
 
-// Invalidate drops every cached entry. The write side calls this after
-// files change so queries never serve pre-edit type information.
+// findGoWork walks up from absDir looking for a go.work file. Returns ""
+// when none is found.
+func findGoWork(absDir string) string {
+	dir := absDir
+	for {
+		candidate := filepath.Join(dir, "go.work")
+		if st, err := os.Stat(candidate); err == nil && !st.IsDir() {
+			return candidate
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return ""
+		}
+		dir = parent
+	}
+}
+
+// collectWatchedFiles records the files whose changes must invalidate the
+// cached package graph: the module's go.mod/go.sum, any enclosing go.work,
+// and the root packages' Go source files.
+func collectWatchedFiles(loaded *LoadedPackages, absDir string) []fileStamp {
+	seen := make(map[string]struct{})
+	var watched []fileStamp
+	add := func(path string) {
+		if path == "" {
+			return
+		}
+		if !filepath.IsAbs(path) {
+			abs, err := filepath.Abs(path)
+			if err != nil {
+				return
+			}
+			path = abs
+		}
+		if _, ok := seen[path]; ok {
+			return
+		}
+		seen[path] = struct{}{}
+		st, err := os.Stat(path)
+		if err != nil || st.IsDir() {
+			return
+		}
+		watched = append(watched, fileStamp{
+			path:  path,
+			mtime: st.ModTime(),
+			size:  st.Size(),
+		})
+	}
+
+	if goMod, _ := goModInfo(absDir); goMod != "" {
+		add(goMod)
+		add(filepath.Join(filepath.Dir(goMod), "go.sum"))
+	}
+	if work := findGoWork(absDir); work != "" {
+		add(work)
+	}
+	if loaded != nil {
+		for _, p := range loaded.Pkgs {
+			if p == nil {
+				continue
+			}
+			for _, f := range p.GoFiles {
+				add(f)
+			}
+			for _, f := range p.CompiledGoFiles {
+				add(f)
+			}
+		}
+	}
+	return watched
+}
+
+// Invalidate drops every cached entry and advances the generation so a
+// load already in flight cannot insert a pre-edit graph when it finishes.
+// The write side calls this after files change so queries never serve
+// pre-edit type information.
 func (l *Loader) Invalidate() {
 	l.mu.Lock()
+	l.ensureInitLocked()
+	l.gen++
 	l.cache = make(map[cacheKey]*cacheEntry)
 	l.mu.Unlock()
+}
+
+// ensureInitLocked makes a zero-value Loader usable. It must be called
+// with l.mu held.
+func (l *Loader) ensureInitLocked() {
+	if l.cache == nil {
+		l.cache = make(map[cacheKey]*cacheEntry)
+	}
+	if l.inflight == nil {
+		l.inflight = make(map[cacheKey]*inflightLoad)
+	}
 }
 
 // sweepLocked drops every entry idle for longer than ttl. It must be
@@ -194,10 +312,10 @@ func (l *Loader) evictLRULocked(mode LoadMode) {
 // information, reusing a cached result when possible. The returned
 // LoadedPackages is shared — callers must not mutate it.
 //
-// Dependency packages pulled in by NeedDeps have their Syntax and
-// TypesInfo released before the graph is cached: callers only inspect the
-// root packages, and the dependency payloads account for most of the
-// retained heap. Dependency types remain reachable through the roots.
+// After loading, the root packages retain only the type-info maps
+// callers use (Defs and Uses): their ASTs, Syntax and the unused
+// TypesInfo maps are released before the graph is cached, as are any
+// dependency payloads.
 //
 // Correctness notes:
 //   - absDir is the key component, so callers MUST pass an absolute,
@@ -241,6 +359,7 @@ func newWithCaps(fullCapacity, graphCapacity int) *Loader {
 	}
 	return &Loader{
 		cache:         make(map[cacheKey]*cacheEntry),
+		inflight:      make(map[cacheKey]*inflightLoad),
 		fullCapacity:  fullCapacity,
 		graphCapacity: graphCapacity,
 	}
@@ -255,37 +374,106 @@ func (l *Loader) LoadGraph(ctx context.Context, absDir string, tests bool) (*Loa
 	return l.load(ctx, cacheKey{absDir: absDir, tests: tests, mode: ModeGraph})
 }
 
-// load implements Load and LoadGraph: cache lookup, freshness check and
-// insertion with per-mode eviction.
+// LoadGraphWithTags is LoadGraph with build tags applied to the package
+// load. The tags are part of the cache key so different tag sets never
+// share a cached graph.
+func (l *Loader) LoadGraphWithTags(ctx context.Context, absDir string, tests bool, tags string) (*LoadedPackages, error) {
+	return l.load(ctx, cacheKey{absDir: absDir, tests: tests, mode: ModeGraph, tags: tags})
+}
+
+// load implements Load and LoadGraph: cache lookup, freshness check,
+// per-key single-flight load and insertion with per-mode eviction.
 func (l *Loader) load(ctx context.Context, key cacheKey) (*LoadedPackages, error) {
 	now := time.Now()
 
 	l.mu.Lock()
+	l.ensureInitLocked()
 	l.sweepLocked(now)
 	entry, ok := l.cache[key]
+	gen := l.gen
 	l.mu.Unlock()
 
 	if ok {
 		// mtime check happens outside the lock: stat is cheap but not
 		// free, and holding the mutex across it would serialize every
 		// cached lookup.
-		if fresh, err := isFresh(entry); err == nil && fresh {
+		fresh, ferr := isFresh(entry)
+		if ferr == nil && fresh {
 			// lastUsed is read under the mutex by the sweep above —
-			// update it under the same lock to keep -race clean.
+			// update it under the same lock to keep -race clean. Verify
+			// the entry is still current so an Invalidate racing with
+			// this lookup cannot return a stale graph.
 			l.mu.Lock()
-			entry.lastUsed = now
+			_, stillPresent := l.cache[key]
+			if stillPresent && l.cache[key] == entry && l.gen == gen {
+				entry.lastUsed = now
+				l.mu.Unlock()
+				l.hits.Add(1)
+				return entry.loaded, nil
+			}
 			l.mu.Unlock()
-			l.hits.Add(1)
-			return entry.loaded, nil
+			return l.load(ctx, key)
 		}
 		// Stale: drop and fall through to a fresh load.
 		l.mu.Lock()
-		delete(l.cache, key)
+		if current, stillPresent := l.cache[key]; stillPresent && current == entry {
+			delete(l.cache, key)
+		}
 		l.mu.Unlock()
 	}
 
+	l.mu.Lock()
+	l.ensureInitLocked()
+	gen = l.gen
+	if call, exists := l.inflight[key]; exists && call.gen == gen {
+		l.mu.Unlock()
+		select {
+		case <-call.done:
+			return call.loaded, call.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 	l.misses.Add(1)
+	call := &inflightLoad{done: make(chan struct{}), gen: gen}
+	l.inflight[key] = call
+	l.mu.Unlock()
 
+	loaded, err := l.performLoad(ctx, key)
+
+	var newEntry *cacheEntry
+	if err == nil {
+		newEntry = &cacheEntry{
+			loaded:   loaded,
+			watched:  collectWatchedFiles(loaded, key.absDir),
+			lastUsed: time.Now(),
+		}
+	}
+
+	l.mu.Lock()
+	if current, exists := l.inflight[key]; exists && current == call {
+		delete(l.inflight, key)
+	}
+	if err == nil && l.gen == gen {
+		now = time.Now()
+		l.sweepLocked(now)
+		delete(l.cache, key)
+		capacity := l.capacityFor(key.mode)
+		for l.modeCountLocked(key.mode) >= capacity {
+			l.evictLRULocked(key.mode)
+		}
+		l.cache[key] = newEntry
+	}
+	call.loaded = loaded
+	call.err = err
+	close(call.done)
+	l.mu.Unlock()
+
+	return loaded, err
+}
+
+// performLoad runs the actual packages.Load invocation for key.
+func (l *Loader) performLoad(ctx context.Context, key cacheKey) (*LoadedPackages, error) {
 	fset := token.NewFileSet()
 	cfg := &packages.Config{
 		Mode:      key.mode.packagesMode(),
@@ -295,34 +483,20 @@ func (l *Loader) load(ctx context.Context, key cacheKey) (*LoadedPackages, error
 		Tests:     key.tests,
 		ParseFile: parseWithoutObjectResolution,
 	}
-	pkgs, err := packages.Load(cfg, "./...")
+	if key.tags != "" {
+		cfg.BuildFlags = []string{"-tags", key.tags}
+	}
+	pkgs, err := loadPackages(cfg, "./...")
 	if err != nil {
 		return nil, fmt.Errorf("load packages from %q: %w", key.absDir, err)
 	}
 
 	if key.mode == ModeFull {
 		releaseDependencyPayloads(pkgs)
+		pruneRootPayloads(pkgs)
 	}
 
-	loaded := &LoadedPackages{Fset: fset, Pkgs: pkgs}
-
-	goModPath, goModMTime := goModInfo(key.absDir)
-	newEntry := &cacheEntry{
-		loaded:     loaded,
-		goModPath:  goModPath,
-		goModMTime: goModMTime,
-		lastUsed:   now,
-	}
-	l.mu.Lock()
-	l.sweepLocked(now)
-	capacity := l.capacityFor(key.mode)
-	for l.modeCountLocked(key.mode) >= capacity {
-		l.evictLRULocked(key.mode)
-	}
-	l.cache[key] = newEntry
-	l.mu.Unlock()
-
-	return loaded, nil
+	return &LoadedPackages{Fset: fset, Pkgs: pkgs}, nil
 }
 
 // capacityFor returns the cache capacity for a mode, falling back to
@@ -372,15 +546,9 @@ func parseWithoutObjectResolution(fset *token.FileSet, filename string, src []by
 }
 
 // releaseDependencyPayloads frees the syntax trees and types.Info tables
-// of every transitive dependency package. Only the root packages returned
-// by Load are ever read by the loader's consumers (find_references,
-// find_definition and rename iterate loaded.Pkgs and the roots' type
-// info); dependency types stay reachable through the roots' types
-// packages, but their parsed ASTs and per-file type info are dead weight.
-// Without this, NeedDeps makes go/packages parse and type-check the
-// entire dependency graph from source: measured on this repository,
-// releasing these fields cuts a cached full load from ~530 MB to ~100 MB
-// of live heap (2,314 dependency syntax files versus 90 root ones).
+// of every transitive dependency package reachable through Imports. Root
+// packages are skipped (they are handled by pruneRootPayloads) and the
+// walk is safe even when the graph carries no dependency payloads at all.
 func releaseDependencyPayloads(roots []*packages.Package) {
 	rootSet := make(map[*packages.Package]struct{}, len(roots))
 	for _, p := range roots {
@@ -407,5 +575,28 @@ func releaseDependencyPayloads(roots []*packages.Package) {
 	}
 	for _, p := range roots {
 		walk(p)
+	}
+}
+
+// pruneRootPayloads drops the root packages' syntax trees and the
+// TypesInfo maps no consumer reads. Loader consumers only consult
+// TypesInfo.Defs and TypesInfo.Uses for identifier attribution; the ASTs
+// (Syntax) and the remaining type-info tables (Types, Selections,
+// Implicits, Scopes, Instances) are dead weight once go/packages has
+// type-checked the roots.
+func pruneRootPayloads(roots []*packages.Package) {
+	for _, p := range roots {
+		if p == nil {
+			continue
+		}
+		p.Syntax = nil
+		if p.TypesInfo == nil {
+			continue
+		}
+		p.TypesInfo.Types = nil
+		p.TypesInfo.Selections = nil
+		p.TypesInfo.Implicits = nil
+		p.TypesInfo.Scopes = nil
+		p.TypesInfo.Instances = nil
 	}
 }

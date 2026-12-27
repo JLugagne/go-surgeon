@@ -5,6 +5,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"slices"
 	"strings"
 
 	"github.com/JLugagne/go-surgeon/internal/surgeon/domain"
@@ -36,10 +37,18 @@ func checkDirectivesIntact(src []byte, filePath string) error {
 
 	srcLines := strings.Split(string(src), "\n")
 
-	// Build a map from declaration start line to the declaration node.
-	declAtLine := make(map[int]ast.Decl)
+	// Build a map from declaration/spec start line to the node. A directive
+	// inside a grouped declaration (e.g. var ( //go:embed ... )) is attached
+	// by CommentMap to the *ast.ValueSpec, not the enclosing *ast.GenDecl,
+	// so spec lines must be recognized as declaration targets too.
+	declAtLine := make(map[int]ast.Node)
 	for _, decl := range f.Decls {
 		declAtLine[fset.Position(decl.Pos()).Line] = decl
+		if gen, ok := decl.(*ast.GenDecl); ok {
+			for _, spec := range gen.Specs {
+				declAtLine[fset.Position(spec.Pos()).Line] = spec
+			}
+		}
 	}
 
 	for _, cg := range f.Comments {
@@ -60,25 +69,24 @@ func checkDirectivesIntact(src []byte, filePath string) error {
 			// attachment — only group/declaration adjacency matters below.
 			directiveLine := fset.Position(c.Pos()).Line
 
-			// Find the declaration associated with this comment group.
-			var assocDecl ast.Decl
+			// Find the declaration (or declaration spec) associated with this
+			// comment group.
+			var assocNode ast.Node
 			for node := range cmap {
-				decl, ok := node.(ast.Decl)
-				if !ok {
+				switch node.(type) {
+				case ast.Decl, ast.Spec:
+				default:
 					continue
 				}
-				for _, assocCG := range cmap[decl] {
-					if assocCG == cg {
-						assocDecl = decl
-						break
-					}
+				if slices.Contains(cmap[node], cg) {
+					assocNode = node
 				}
-				if assocDecl != nil {
+				if assocNode != nil {
 					break
 				}
 			}
 
-			if assocDecl == nil {
+			if assocNode == nil {
 				// Not associated with any declaration: check for blank line
 				// or non-declaration following the directive.
 				nextLine := directiveLine + 1
@@ -109,10 +117,10 @@ func checkDirectivesIntact(src []byte, filePath string) error {
 					break
 				}
 			} else {
-				// Associated with a declaration: verify no blank line between
-				// end of comment group and start of declaration.
+				// Associated with a declaration/spec: verify no blank line
+				// between end of comment group and start of declaration.
 				groupEndLine := fset.Position(cg.End()).Line
-				declStartLine := fset.Position(assocDecl.Pos()).Line
+				declStartLine := fset.Position(assocNode.Pos()).Line
 				if declStartLine != groupEndLine+1 {
 					return &domain.Error{
 						Code: "PATCH_BREAKS_DIRECTIVE",

@@ -182,7 +182,7 @@ then "graph --focus <pkg>" to zoom in on a specific package with full context.`,
 				for _, file := range pkg.Files {
 					fmt.Println(file.Path)
 					for _, sym := range file.Symbols {
-						for _, line := range strings.Split(sym, "\n") {
+						for line := range strings.SplitSeq(sym, "\n") {
 							fmt.Printf("  %s\n", line)
 						}
 					}
@@ -244,5 +244,3 @@ func findDirectSubPackages(dir string) []string {
 	sort.Strings(result)
 	return result
 }
-
-type Dummy struct{}

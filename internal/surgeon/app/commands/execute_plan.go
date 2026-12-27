@@ -33,7 +33,7 @@ type ExecutePlanHandler struct {
 func NewExecutePlanHandler(fs filesystem.FileSystem) *ExecutePlanHandler {
 	return &ExecutePlanHandler{
 		fs:         fs,
-		ifaceCache: newIfaceLRU(50),
+		ifaceCache: newIfaceLRU(8),
 		loader:     loader.New(),
 		locks:      newFileLocks(),
 	}
@@ -663,12 +663,10 @@ func findDeclOffsets(fset *token.FileSet, f *ast.File, name string) (declOffsets
 					docStart = fset.Position(gen.Doc.Pos()).Offset
 				}
 				out := declOffsets{
-					nodeOffsets: nodeOffsets{
-						DocStart:  docStart,
-						NodeStart: fset.Position(gen.Pos()).Offset,
-						End:       fset.Position(gen.End()).Offset,
-						HasDoc:    gen.Doc != nil,
-					},
+					DocStart:     docStart,
+					NodeStart:    fset.Position(gen.Pos()).Offset,
+					End:          fset.Position(gen.End()).Offset,
+					HasDoc:       gen.Doc != nil,
 					Grouped:      len(gen.Specs) > 1,
 					SpecDocStart: fset.Position(sp.Pos()).Offset,
 					SpecEnd:      fset.Position(sp.End()).Offset,
@@ -927,7 +925,7 @@ func insertCallIntoFunc(fset *token.FileSet, f *ast.File, src []byte, identifier
 
 	// Idempotency: if the exact call is already present, no-op.
 	callTrimmed := strings.TrimSpace(call)
-	for _, line := range strings.Split(bodyContent, "\n") {
+	for line := range strings.SplitSeq(bodyContent, "\n") {
 		if strings.TrimSpace(line) == callTrimmed {
 			return nil, fmt.Sprintf("insert_call: %q already present in %s — skipped", callTrimmed, identifier), nil
 		}
@@ -1015,7 +1013,7 @@ func findLastReturnOffset(fset *token.FileSet, fn *ast.FuncDecl, bodyEnd int) in
 // detectBodyIndent returns the indentation string used by the first non-empty
 // line in bodyContent (the text between the function's braces), defaulting to a tab.
 func detectBodyIndent(bodyContent string) string {
-	for _, line := range strings.Split(bodyContent, "\n") {
+	for line := range strings.SplitSeq(bodyContent, "\n") {
 		trimmed := strings.TrimLeft(line, " \t")
 		if trimmed == "" {
 			continue
@@ -1171,12 +1169,64 @@ func (h *ExecutePlanHandler) runPlan(ctx context.Context, plan domain.Plan) (dom
 // commitOverlay flushes the overlay's writes and deletions through the real
 // filesystem (running goimports per file). Only disk errors can interrupt a
 // commit — validation failures were already caught during the overlay run.
+// Before touching anything we snapshot every affected path; if a later write
+// or delete fails, the already-applied changes are rolled back so the commit
+// is all-or-nothing at the filesystem boundary too.
 func (h *ExecutePlanHandler) commitOverlay(ctx context.Context, overlay *previewFS, res domain.PlanResult) (domain.PlanResult, error) {
 	paths := make([]string, 0, len(overlay.files))
 	for p := range overlay.files {
 		paths = append(paths, p)
 	}
 	sort.Strings(paths)
+
+	type originalState struct {
+		existed bool
+		data    []byte
+	}
+	originals := make(map[string]originalState, len(overlay.files)+len(overlay.deleted))
+	capture := func(path string) {
+		if _, ok := originals[path]; ok {
+			return
+		}
+		data, err := h.fs.ReadFile(ctx, path)
+		if err != nil {
+			originals[path] = originalState{existed: false}
+			return
+		}
+		originals[path] = originalState{existed: true, data: data}
+	}
+	for _, path := range paths {
+		capture(path)
+	}
+	for path := range overlay.deleted {
+		capture(path)
+	}
+
+	var touched []string
+	rollback := func(primary error) error {
+		var restoreErrs []string
+		for i := len(touched) - 1; i >= 0; i-- {
+			path := touched[i]
+			orig := originals[path]
+			if orig.existed {
+				if _, rerr := h.fs.WriteFile(ctx, path, orig.data); rerr != nil {
+					restoreErrs = append(restoreErrs, fmt.Sprintf("%s: %v", path, rerr))
+				}
+			} else {
+				if derr := h.fs.DeleteFile(ctx, path); derr != nil && !os.IsNotExist(derr) {
+					restoreErrs = append(restoreErrs, fmt.Sprintf("%s: %v", path, derr))
+				}
+			}
+		}
+		if len(restoreErrs) > 0 {
+			return &domain.Error{
+				Code:    "WRITE_ERROR",
+				Message: fmt.Sprintf("%v (rollback failed for %s)", primary, strings.Join(restoreErrs, "; ")),
+				Err:     primary,
+			}
+		}
+		return primary
+	}
 
 	seen := make(map[string]bool)
 	var addedImports []string
@@ -1186,9 +1236,10 @@ func (h *ExecutePlanHandler) commitOverlay(ctx context.Context, overlay *preview
 				return domain.PlanResult{}, &domain.Error{Code: "INTERNAL_ERROR", Message: "failed to create directory", Err: err}
 			}
 		}
+		touched = append(touched, path)
 		imps, err := h.fs.WriteFile(ctx, path, overlay.files[path])
 		if err != nil {
-			return domain.PlanResult{}, err
+			return domain.PlanResult{}, rollback(err)
 		}
 		for _, imp := range imps {
 			if !seen[imp] {
@@ -1204,11 +1255,13 @@ func (h *ExecutePlanHandler) commitOverlay(ctx context.Context, overlay *preview
 	}
 	sort.Strings(deleted)
 	for _, path := range deleted {
+		touched = append(touched, path)
 		if err := h.fs.DeleteFile(ctx, path); err != nil {
-			return domain.PlanResult{}, err
+			return domain.PlanResult{}, rollback(err)
 		}
 	}
 
+	h.invalidateIfaceCache()
 	res.Files = overlay.WrittenFiles()
 	res.FilesModified = len(res.Files)
 	res.AddedImports = addedImports

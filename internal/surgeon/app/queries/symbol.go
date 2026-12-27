@@ -3,9 +3,9 @@ package queries
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"go/ast"
-	"go/parser"
 	"go/token"
 	"os"
 	"path/filepath"
@@ -18,13 +18,14 @@ import (
 )
 
 type SurgeonQueriesHandler struct {
-	fs       filesystem.FileSystem
-	resolver *moduleResolver
-	loader   *loader.Loader
+	fs         filesystem.FileSystem
+	resolver   *moduleResolver
+	loader     *loader.Loader
+	parseCache fileParseCache
 }
 
 func NewSurgeonQueriesHandler(fs filesystem.FileSystem) *SurgeonQueriesHandler {
-	return &SurgeonQueriesHandler{fs: fs, resolver: newModuleResolver(), loader: loader.New()}
+	return &SurgeonQueriesHandler{fs: fs, resolver: newModuleResolverIn(rootOf(fs)), loader: loader.New()}
 }
 
 // WithLoader lets callers share a package loader cache across handlers
@@ -44,6 +45,9 @@ func (h *SurgeonQueriesHandler) Loader() *loader.Loader {
 }
 
 func (h *SurgeonQueriesHandler) FindSymbols(ctx context.Context, query domain.SymbolQuery, targetDir string) ([]domain.SymbolResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if query.AtLine > 0 {
 		result, err := h.findSymbolAtLine(ctx, query)
 		if err != nil {
@@ -80,12 +84,19 @@ func (h *SurgeonQueriesHandler) FindSymbols(ctx context.Context, query domain.Sy
 		nameRE = re
 	}
 
-	err := filepath.Walk(targetDir, func(path string, info os.FileInfo, err error) error {
+	walkDir := h.anchorPath(targetDir)
+	err := filepath.Walk(walkDir, func(path string, info os.FileInfo, err error) error {
+		if cerr := ctx.Err(); cerr != nil {
+			return cerr
+		}
 		if err != nil {
-			return nil // skip errors
+			if path == walkDir {
+				return err
+			}
+			return nil // skip errors in children
 		}
 		if info.IsDir() {
-			if info.Name() == "vendor" || (strings.HasPrefix(info.Name(), ".") && path != ".") {
+			if info.Name() == "vendor" || (strings.HasPrefix(info.Name(), ".") && path != walkDir) {
 				return filepath.SkipDir
 			}
 			return nil
@@ -97,16 +108,11 @@ func (h *SurgeonQueriesHandler) FindSymbols(ctx context.Context, query domain.Sy
 			return nil
 		}
 
-		src, err := h.fs.ReadFile(ctx, path)
+		parsed, err := h.parseFileCached(ctx, path)
 		if err != nil {
 			return nil
 		}
-
-		fset := token.NewFileSet()
-		f, err := parser.ParseFile(fset, path, src, parser.ParseComments)
-		if err != nil {
-			return nil
-		}
+		src, fset, f := parsed.src, parsed.fset, parsed.file
 
 		var outline []domain.OutlineEntry
 		if query.Context == "file" {
@@ -155,6 +161,9 @@ func (h *SurgeonQueriesHandler) FindSymbols(ctx context.Context, query domain.Sy
 			}
 		}
 
+		if cerr := ctx.Err(); cerr != nil {
+			return cerr
+		}
 		return nil
 	})
 
@@ -477,15 +486,14 @@ func (h *SurgeonQueriesHandler) findSymbolAtLine(ctx context.Context, query doma
 	if query.File == "" {
 		return nil, fmt.Errorf("file is required when at_line is set")
 	}
-	src, err := h.fs.ReadFile(ctx, query.File)
+	parsed, err := h.parseFileCached(ctx, query.File)
 	if err != nil {
+		if pe, ok := errors.AsType[*parseSourceError](err); ok {
+			return nil, fmt.Errorf("cannot parse %s: %w", query.File, pe.err)
+		}
 		return nil, fmt.Errorf("cannot read %s: %w", query.File, err)
 	}
-	fset := token.NewFileSet()
-	f, err := parser.ParseFile(fset, query.File, src, parser.ParseComments)
-	if err != nil {
-		return nil, fmt.Errorf("cannot parse %s: %w", query.File, err)
-	}
+	src, fset, f := parsed.src, parsed.fset, parsed.file
 	var outline []domain.OutlineEntry
 	if query.Context == "file" {
 		outline = buildFileOutline(fset, src, f)

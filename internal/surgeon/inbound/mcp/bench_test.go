@@ -35,7 +35,7 @@ func benchServer(b *testing.B) *mcp.ClientSession {
 	fs := outboundfs.NewFileSystem()
 	commands := appcommands.NewExecutePlanHandler(fs)
 	queries := appqueries.NewSurgeonQueriesHandler(fs)
-	server := surgeonmcp.NewServer(commands, queries)
+	server := surgeonmcp.NewServer(commands, queries, "bench")
 
 	clientTransport, serverTransport := mcp.NewInMemoryTransports()
 	ctx := context.Background()

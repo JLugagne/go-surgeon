@@ -13,11 +13,11 @@ import (
 )
 
 // TestLoader_ReleasesDependencySyntaxAndTypeInfo pins the heap contract:
-// after Load, dependency packages must no longer retain their parsed
-// syntax or per-file type info. With NeedDeps go/packages parses and
-// type-checks the whole dependency graph from source, and on a real
-// module those payloads are ~80% of the cached graph even though every
-// loader consumer only reads the root packages.
+// after Load, neither root nor dependency packages retain syntax trees,
+// and root TypesInfo keeps only the Defs and Uses maps consumed by
+// find_references, find_definition and rename. NeedDeps is omitted from
+// DefaultMode so dependencies are not parsed from source in the first
+// place, but any payloads attached to reachable imports are still pruned.
 func TestLoader_ReleasesDependencySyntaxAndTypeInfo(t *testing.T) {
 	depDir := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(depDir, "go.mod"), []byte("module example.com/dep\n\ngo 1.25\n"), 0644))
@@ -40,8 +40,15 @@ func TestLoader_ReleasesDependencySyntaxAndTypeInfo(t *testing.T) {
 		}
 	}
 	require.NotNil(t, root, "root package must be returned by Load")
-	require.NotEmpty(t, root.Syntax, "root syntax must be retained")
+	assert.Nil(t, root.Syntax, "root syntax must be released before caching")
 	require.NotNil(t, root.TypesInfo, "root type info must be retained")
+	assert.Nil(t, root.TypesInfo.Types, "unused root Types map must be released")
+	assert.Nil(t, root.TypesInfo.Selections, "unused root Selections map must be released")
+	assert.Nil(t, root.TypesInfo.Implicits, "unused root Implicits map must be released")
+	assert.Nil(t, root.TypesInfo.Scopes, "unused root Scopes map must be released")
+	assert.Nil(t, root.TypesInfo.Instances, "unused root Instances map must be released")
+	assert.NotNil(t, root.TypesInfo.Defs, "root Defs must be retained")
+	assert.NotNil(t, root.TypesInfo.Uses, "root Uses must be retained")
 
 	dep := root.Imports["example.com/dep"]
 	require.NotNil(t, dep, "dependency must be reachable through Imports")

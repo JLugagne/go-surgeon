@@ -87,15 +87,18 @@ func TestPinnedSourceAddsVPrefix(t *testing.T) {
 }
 
 func TestPinnedSourceDownload(t *testing.T) {
+	var gotAuth string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/asset" {
 			http.NotFound(w, r)
 			return
 		}
+		gotAuth = r.Header.Get("Authorization")
 		_, _ = w.Write([]byte("binary-bytes"))
 	}))
 	defer server.Close()
 	t.Setenv("GITHUB_API_URL", server.URL)
+	t.Setenv("GITHUB_TOKEN", "secret-token")
 
 	src, err := newPinnedSource("JLugagne", "go-surgeon", "v1.2.7")
 	if err != nil {
@@ -107,6 +110,85 @@ func TestPinnedSourceDownload(t *testing.T) {
 	}
 	if string(data) != "binary-bytes" {
 		t.Fatalf("data = %q, want binary-bytes", data)
+	}
+	if gotAuth != "Bearer secret-token" {
+		t.Fatalf("Authorization = %q, want Bearer token for trusted API host", gotAuth)
+	}
+}
+
+func TestPinnedSourceDownloadDoesNotSendTokenToUntrustedHost(t *testing.T) {
+	apiServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	defer apiServer.Close()
+
+	var gotAuth string
+	assetServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/asset" {
+			http.NotFound(w, r)
+			return
+		}
+		gotAuth = r.Header.Get("Authorization")
+		_, _ = w.Write([]byte("binary-bytes"))
+	}))
+	defer assetServer.Close()
+	t.Setenv("GITHUB_API_URL", apiServer.URL)
+	t.Setenv("GITHUB_TOKEN", "secret-token")
+
+	src, err := newPinnedSource("JLugagne", "go-surgeon", "v1.2.7")
+	if err != nil {
+		t.Fatalf("newPinnedSource: %v", err)
+	}
+	data, err := src.Download(context.Background(), goselfupdate.Asset{
+		Name: "go-surgeon_linux_amd64.tar.gz",
+		URL:  assetServer.URL + "/asset",
+	})
+	if err != nil {
+		t.Fatalf("Download: %v", err)
+	}
+	if string(data) != "binary-bytes" {
+		t.Fatalf("data = %q, want binary-bytes", data)
+	}
+	if gotAuth != "" {
+		t.Fatalf("Authorization header leaked to untrusted host: %q", gotAuth)
+	}
+}
+
+func TestPinnedSourceDownloadRejectsOversizedBody(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("0123456789abcdefX"))
+	}))
+	defer server.Close()
+	t.Setenv("GITHUB_API_URL", server.URL)
+
+	src, err := newPinnedSource("JLugagne", "go-surgeon", "v1.2.7")
+	if err != nil {
+		t.Fatalf("newPinnedSource: %v", err)
+	}
+	src.maxDownloadBytes = 16
+	if _, err := src.Download(context.Background(), goselfupdate.Asset{Name: "asset", URL: server.URL + "/asset"}); err == nil {
+		t.Fatal("expected oversized download to be rejected")
+	}
+}
+
+func TestTrustedDownloadHost(t *testing.T) {
+	cases := []struct {
+		name     string
+		apiBase  string
+		assetURL string
+		want     bool
+	}{
+		{"api host", "https://api.github.com", "https://api.github.com/repos/x/y/assets/1", true},
+		{"github.com", "https://api.github.com", "https://github.com/o/r/releases/download/v1/a.tar.gz", true},
+		{"custom api host", "https://ghe.example.com/api", "https://ghe.example.com/assets/a.tar.gz", true},
+		{"foreign host", "https://api.github.com", "https://evil.example.com/a.tar.gz", false},
+		{"spoofed github suffix", "https://api.github.com", "https://github.com.evil.example.com/a.tar.gz", false},
+		{"non-http scheme", "https://api.github.com", "file:///tmp/a.tar.gz", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := trustedDownloadHost(tc.apiBase, tc.assetURL); got != tc.want {
+				t.Fatalf("trustedDownloadHost(%q, %q) = %v, want %v", tc.apiBase, tc.assetURL, got, tc.want)
+			}
+		})
 	}
 }
 

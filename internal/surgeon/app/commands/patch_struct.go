@@ -43,6 +43,21 @@ func (h *ExecutePlanHandler) PatchStruct(ctx context.Context, req domain.PatchSt
 	working := make([]*element, len(elements))
 	copy(working, elements)
 
+	hasAutoTag, hasOtherOps := false, false
+	for _, p := range req.Patches {
+		if p.Op == domain.StructPatchOpAutoTag {
+			hasAutoTag = true
+		} else {
+			hasOtherOps = true
+		}
+	}
+	if hasAutoTag && hasOtherOps {
+		return domain.PatchStructResult{}, &domain.Error{
+			Code:    "PATCH_FAILED",
+			Message: "auto_tag op cannot be combined with other struct ops in the same patch call; split into two patch calls",
+		}
+	}
+
 	var errs []string
 	for i, p := range req.Patches {
 		if msg := applyStructPatch(&working, elements, p); msg != "" {
@@ -416,6 +431,23 @@ func applyStructPatch(working *[]*element, original []*element, p domain.StructP
 		(*working)[idx].dirty = true
 		return ""
 
+	case domain.StructPatchOpAutoTag:
+		if strings.TrimSpace(p.Format) == "" {
+			return "auto_tag requires non-empty format (e.g. 'json' or 'bson')"
+		}
+		for _, e := range *working {
+			if e.kind != "field" || !ast.IsExported(e.name) {
+				continue
+			}
+			existing := strings.Trim(e.tag, "`")
+			merged := mergeTags(existing, autoTagValue(e.name, p.Format))
+			if merged != existing {
+				e.tag = formatTag(merged)
+				e.dirty = true
+			}
+		}
+		return ""
+
 	default:
 		return fmt.Sprintf("unknown op %q", p.Op)
 	}
@@ -445,33 +477,23 @@ func listNames(elems []*element) string {
 // multiple add_field patches in a row behave predictably.
 // insertElement inserts newElem into *working at the position specified by
 // before/after/position. Anchors are resolved against the WORKING list
-// (which already reflects previous patches in the same call), falling
-// back to the ORIGINAL list for anchors that may have been removed by
-// earlier patches — this way several add_field patches in a row can
-// reference each other's newly-added fields as anchors.
+// (which already reflects previous patches in the same call), so several
+// add_field patches in a row can reference each other's newly-added fields
+// as anchors. An anchor removed by an earlier patch in the same call is an
+// explicit error rather than silently appending at the end.
 func insertElement(working *[]*element, original []*element, before, after, position string, newElem *element) string {
+	_ = original
 	switch {
 	case before != "":
 		wIdx := findElement(*working, before)
 		if wIdx == -1 {
-			// Anchor may have been removed by an earlier patch; fall back to
-			// the original list so the agent still sees it exists in intent.
-			if findElement(original, before) == -1 {
-				return fmt.Sprintf("anchor before=%q not found. Current fields: %s", before, listNames(*working))
-			}
-			// Removed-by-earlier-patch case: append at end as best-effort.
-			*working = append(*working, newElem)
-			return ""
+			return fmt.Sprintf("anchor before=%q not found. Current fields: %s", before, listNames(*working))
 		}
 		*working = insertAt(*working, wIdx, newElem)
 	case after != "":
 		wIdx := findElement(*working, after)
 		if wIdx == -1 {
-			if findElement(original, after) == -1 {
-				return fmt.Sprintf("anchor after=%q not found. Current fields: %s", after, listNames(*working))
-			}
-			*working = append(*working, newElem)
-			return ""
+			return fmt.Sprintf("anchor after=%q not found. Current fields: %s", after, listNames(*working))
 		}
 		*working = insertAt(*working, wIdx+1, newElem)
 	case position == "first":
@@ -541,7 +563,7 @@ func extractDocText(g *ast.CommentGroup) string {
 // struct braces. Defaults to a single tab if no existing line is found.
 func detectStructIndent(src []byte, lbraceOff, rbraceOff int) string {
 	body := string(src[lbraceOff+1 : rbraceOff])
-	for _, line := range strings.Split(body, "\n") {
+	for line := range strings.SplitSeq(body, "\n") {
 		trimmed := strings.TrimLeft(line, " \t")
 		if trimmed == "" {
 			continue
@@ -650,7 +672,7 @@ func renderGroupRun(run []*element, indent string) []string {
 func renderElement(e *element, indent string) string {
 	var b strings.Builder
 	if e.doc != "" {
-		for _, line := range strings.Split(e.doc, "\n") {
+		for line := range strings.SplitSeq(e.doc, "\n") {
 			b.WriteString(indent)
 			if line == "" {
 				b.WriteString("//")

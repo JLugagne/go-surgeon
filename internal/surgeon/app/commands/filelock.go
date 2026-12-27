@@ -2,6 +2,7 @@ package commands
 
 import (
 	"context"
+	"slices"
 	"sort"
 	"sync"
 
@@ -70,8 +71,8 @@ func (l *fileLocks) acquire(keys ...string) func() {
 			}
 		}
 		l.mu.Unlock()
-		for i := len(held) - 1; i >= 0; i-- {
-			held[i].mu.Unlock()
+		for _, h := range slices.Backward(held) {
+			h.mu.Unlock()
 		}
 	}
 }

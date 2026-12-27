@@ -97,10 +97,10 @@ func capitalizeFirst(s string) string {
 //	"*bookRepo"  → "*bookRepo"  (unexported, unchanged)
 func qualifyType(typStr, pkgName string) string {
 	// Strip pointer/slice sigils to examine the base type.
-	prefix := ""
+	var prefix strings.Builder
 	base := typStr
 	for len(base) > 0 && (base[0] == '*' || base[0] == '[' || base[0] == ']') {
-		prefix += string(base[0])
+		prefix.WriteString(string(base[0]))
 		base = base[1:]
 	}
 	if base == "" {
@@ -114,7 +114,7 @@ func qualifyType(typStr, pkgName string) string {
 	if !unicode.IsUpper([]rune(base)[0]) {
 		return typStr
 	}
-	return prefix + pkgName + "." + base
+	return prefix.String() + pkgName + "." + base
 }
 
 // qualifyTypeExpr renders a type expression as Go source, prefixing every
@@ -157,7 +157,14 @@ func qualifyTypeExpr(expr ast.Expr, src []byte, fset *token.FileSet, pkgName str
 }
 
 func (h *ExecutePlanHandler) GenerateTest(ctx context.Context, filePath, identifier string) (string, error) {
-	ctx, unlock := h.lockFiles(ctx, filePath)
+	ext := filepath.Ext(filePath)
+	base := strings.TrimSuffix(filePath, ext)
+	blackBoxTestPath := base + "_test" + ext
+	internalTestPath := base + "_internal_test" + ext
+	// Lock the source file AND both possible derived test files up front so
+	// concurrent generations targeting the same test file serialize and cannot
+	// lose each other's appends.
+	ctx, unlock := h.lockFiles(ctx, filePath, blackBoxTestPath, internalTestPath)
 	defer unlock()
 	src, err := h.fs.ReadFile(ctx, filePath)
 	if err != nil {
@@ -333,22 +340,25 @@ func (h *ExecutePlanHandler) GenerateTest(ctx context.Context, filePath, identif
 	_ = returnsError
 	_ = recvVar
 
-	// Formatted generated code
+	// Formatted generated code. A format failure means the generated code is
+	// invalid — propagate it instead of silently writing unformatted garbage.
 	formattedTest, err := format.Source(buf.Bytes())
 	if err != nil {
-		formattedTest = buf.Bytes() // fallback
+		return "", &domain.Error{
+			Code:    "FORMAT_ERROR",
+			Message: fmt.Sprintf("failed to format generated test for %s: %v", identifier, err),
+			Err:     err,
+		}
 	}
 
 	// Determine target test file.
 	// - exported func/receiver  → file_test.go       (package xxx_test)
 	// - unexported func/receiver → file_internal_test.go (package xxx, white-box)
-	ext := filepath.Ext(filePath)
-	base := strings.TrimSuffix(filePath, ext)
 	var testFile string
 	if blackBox {
-		testFile = base + "_test" + ext
+		testFile = blackBoxTestPath
 	} else {
-		testFile = base + "_internal_test" + ext
+		testFile = internalTestPath
 	}
 
 	testFileSrc, err := h.fs.ReadFile(ctx, testFile)
@@ -382,6 +392,33 @@ func (h *ExecutePlanHandler) GenerateTest(ctx context.Context, filePath, identif
 			return "", &domain.Error{Code: "READ_ERROR", Message: "failed to read test file", Err: err}
 		}
 	} else {
+		// Verify the existing test file's package clause matches what this
+		// generated test needs; appending a white-box test into a
+		// `pkg_test` file (or vice versa) would produce invalid Go.
+		expectedPkg := pkgName
+		if blackBox {
+			expectedPkg = pkgName + "_test"
+		}
+		testFset := token.NewFileSet()
+		tf, parseErr := parser.ParseFile(testFset, testFile, testFileSrc, parser.PackageClauseOnly)
+		if parseErr != nil {
+			return "", &domain.Error{
+				Code:    "PARSE_ERROR",
+				Message: fmt.Sprintf("failed to parse existing test file %s: %v", testFile, parseErr),
+				Err:     parseErr,
+			}
+		}
+		if tf.Name == nil || tf.Name.Name != expectedPkg {
+			gotPkg := ""
+			if tf.Name != nil {
+				gotPkg = tf.Name.Name
+			}
+			return "", &domain.Error{
+				Code:    "PACKAGE_MISMATCH",
+				Message: fmt.Sprintf("existing test file %s has package %q but generated test requires package %q; refusing to append incompatible package", testFile, gotPkg, expectedPkg),
+			}
+		}
+
 		// File exists: check that testName is not already declared.
 		// For unexported functions, also check the black-box file to avoid
 		// generating a duplicate that would shadow or conflict.
@@ -389,7 +426,7 @@ func (h *ExecutePlanHandler) GenerateTest(ctx context.Context, filePath, identif
 			return testFile, nil
 		}
 		if !blackBox {
-			bbFile := base + "_test" + ext
+			bbFile := blackBoxTestPath
 			if bbSrc, bbErr := h.fs.ReadFile(ctx, bbFile); bbErr == nil {
 				if testFuncExists(bbSrc, testName) {
 					return bbFile, nil
@@ -401,6 +438,9 @@ func (h *ExecutePlanHandler) GenerateTest(ctx context.Context, filePath, identif
 	updatedTestSrc := append(testFileSrc, '\n')
 	updatedTestSrc = append(updatedTestSrc, formattedTest...)
 
+	if vErr := validateGoSource(testFile, updatedTestSrc); vErr != nil {
+		return "", vErr
+	}
 	if _, err := h.fs.WriteFile(ctx, testFile, updatedTestSrc); err != nil {
 		return "", &domain.Error{Code: "WRITE_ERROR", Message: "failed to write test file", Err: err}
 	}

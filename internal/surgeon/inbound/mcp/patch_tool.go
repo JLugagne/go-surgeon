@@ -99,10 +99,10 @@ func normalizePatchInput(in patchInput) (patchInput, *mcp.CallToolResult) {
 	hasItems := len(in.Items) > 0
 
 	if hasTopLevel && hasItems {
-		return patchInput{}, errorResult("cannot mix top-level (file/identifier/patches/...) with items[]; use one shape or the other")
+		return patchInput{}, invalidArgumentResult("cannot mix top-level (file/identifier/patches/...) with items[]; use one shape or the other")
 	}
 	if !hasTopLevel && !hasItems {
-		return patchInput{}, errorResult("either set items[] for bulk, or file+patches (and identifier for non-file targets) for single-target")
+		return patchInput{}, invalidArgumentResult("either set items[] for bulk, or file+patches (and identifier for non-file targets) for single-target")
 	}
 
 	if hasItems {
@@ -154,9 +154,9 @@ func registerPatchTool(s *mcp.Server, commands service.SurgeonCommands) {
 		case "decl":
 			return handlePatchDecl(ctx, commands, in)
 		case "":
-			return errorResult("target is required: function, struct, interface, file, or decl"), nil, nil
+			return invalidArgumentResult("target is required: function, struct, interface, file, or decl"), nil, nil
 		default:
-			return errorResult(fmt.Sprintf("unknown target %q — must be one of: function, struct, interface, file, decl", in.Target)), nil, nil
+			return invalidArgumentResult(fmt.Sprintf("unknown target %q — must be one of: function, struct, interface, file, decl", in.Target)), nil, nil
 		}
 	})
 }
@@ -188,7 +188,7 @@ func handlePatchFunction(ctx context.Context, commands service.SurgeonCommands, 
 	for i, it := range in.Items {
 		ops, err := decodeFunctionOps(it.Patches)
 		if err != nil {
-			return errorResult(fmt.Sprintf("items[%d].patches must be an array of function patch ops: %v", i, err)), nil, nil
+			return invalidArgumentResult(fmt.Sprintf("items[%d].patches must be an array of function patch ops: %v", i, err)), nil, nil
 		}
 		itemOps[i] = ops
 		patches := make([]domain.FunctionPatch, len(ops))
@@ -309,7 +309,7 @@ func handlePatchStruct(ctx context.Context, commands service.SurgeonCommands, in
 	for i, it := range in.Items {
 		ops, err := decodeStructOps(it.Patches)
 		if err != nil {
-			return errorResult(fmt.Sprintf("items[%d].patches must be an array of struct patch ops: %v", i, err)), nil, nil
+			return invalidArgumentResult(fmt.Sprintf("items[%d].patches must be an array of struct patch ops: %v", i, err)), nil, nil
 		}
 		itemOps[i] = ops
 		for _, p := range ops {
@@ -321,17 +321,17 @@ func handlePatchStruct(ctx context.Context, commands service.SurgeonCommands, in
 		}
 	}
 	if hasAutoTag && hasOther {
-		return errorResult("auto_tag op cannot be combined with other struct ops in the same patch call; split into two patch calls"), nil, nil
+		return invalidArgumentResult("auto_tag op cannot be combined with other struct ops in the same patch call; split into two patch calls"), nil, nil
 	}
 	if hasAutoTag {
 		// Validate auto_tag ops: format required, no foreign fields.
 		for i, ops := range itemOps {
 			for j, p := range ops {
 				if p.Format == "" {
-					return errorResult(fmt.Sprintf("items[%d].patches[%d]: auto_tag requires non-empty format (e.g. 'json' or 'bson')", i, j)), nil, nil
+					return invalidArgumentResult(fmt.Sprintf("items[%d].patches[%d]: auto_tag requires non-empty format (e.g. 'json' or 'bson')", i, j)), nil, nil
 				}
 				if p.Name != "" || p.Tag != "" || p.From != "" || p.To != "" || p.Type != "" || p.Doc != "" || p.Before != "" || p.After != "" || p.Position != "" {
-					return errorResult(fmt.Sprintf("items[%d].patches[%d]: auto_tag op only accepts 'format'; got extra fields", i, j)), nil, nil
+					return invalidArgumentResult(fmt.Sprintf("items[%d].patches[%d]: auto_tag op only accepts 'format'; got extra fields", i, j)), nil, nil
 				}
 			}
 		}
@@ -350,6 +350,7 @@ func handlePatchStruct(ctx context.Context, commands service.SurgeonCommands, in
 				To:       p.To,
 				Type:     p.Type,
 				Tag:      p.Tag,
+				Format:   p.Format,
 				Doc:      p.Doc,
 				Before:   p.Before,
 				After:    p.After,
@@ -418,13 +419,54 @@ func renderSingleStruct(it patchItemInput, result domain.PatchStructResult) *mcp
 	return res
 }
 
-// handlePatchStructAutoTag dispatches auto_tag struct ops to
-// commands.TagStruct (one call per (item, op) pair) and aggregates the
-// results into the shared patchBulkOutput shape. Sequential, NOT
-// atomic across items — on failure of item K, items 0..K-1 remain
-// written. This matches the existing semantics for other non-bulk
-// targets (interface, file, decl).
+// handlePatchStructAutoTag dispatches auto_tag struct ops. The real
+// ExecutePlanHandler routes through the shared PatchStruct/PatchStructBulk
+// engine, which stages all auto_tag items in a single overlay and commits
+// atomically. Test doubles without PreviewWith fall back to the legacy
+// TagStruct loop (sequential, one call per item/op) for compatibility.
 func handlePatchStructAutoTag(ctx context.Context, commands service.SurgeonCommands, in patchInput, itemOps [][]structPatchOpInput) (*mcp.CallToolResult, any, error) {
+	if _, ok := commands.(previewExecutor); ok {
+		bulkItems := make([]domain.PatchStructBulkItem, len(in.Items))
+		for i, it := range in.Items {
+			ops := itemOps[i]
+			patches := make([]domain.StructPatch, len(ops))
+			for j, p := range ops {
+				patches[j] = domain.StructPatch{
+					Op:     domain.StructPatchOpAutoTag,
+					Format: p.Format,
+				}
+			}
+			bulkItems[i] = domain.PatchStructBulkItem{
+				FilePath:   it.File,
+				Identifier: it.Identifier,
+				Patches:    patches,
+			}
+		}
+		if len(in.Items) == 1 {
+			result, err := commands.PatchStruct(ctx, domain.PatchStructRequest{
+				FilePath:   in.Items[0].File,
+				Identifier: in.Items[0].Identifier,
+				Patches:    bulkItems[0].Patches,
+				Preview:    in.Preview,
+			})
+			if err != nil {
+				return errorResultWithCode(fmt.Sprintf("ERROR (patch struct auto_tag item 0): %v", err), err), nil, nil
+			}
+			return renderSingleStruct(in.Items[0], result), nil, nil
+		}
+		result, err := commands.PatchStructBulk(ctx, domain.PatchStructBulkRequest{
+			Items:   bulkItems,
+			Preview: in.Preview,
+		})
+		if err != nil {
+			return errorResultWithCode(fmt.Sprintf("ERROR (patch struct auto_tag): %v", err), err), nil, nil
+		}
+		out := buildStructBulkOutput(in.Items, result)
+		res := textResult(renderBulkText(out.Items, result.Preview, result.Diff))
+		res.StructuredContent = out
+		return res, nil, nil
+	}
+
 	out := patchBulkOutput{Preview: in.Preview, Items: make([]patchOutput, 0, len(in.Items))}
 	var diffs []string
 	for i, it := range in.Items {
@@ -495,7 +537,7 @@ func handlePatchInterface(ctx context.Context, commands service.SurgeonCommands,
 	for i, it := range in.Items {
 		ops, err := decodeInterfaceOps(it.Patches)
 		if err != nil {
-			return errorResult(fmt.Sprintf("items[%d].patches must be an array of interface patch ops: %v", i, err)), nil, nil
+			return invalidArgumentResult(fmt.Sprintf("items[%d].patches must be an array of interface patch ops: %v", i, err)), nil, nil
 		}
 		patches := make([]domain.InterfacePatch, len(ops))
 		for j, p := range ops {
@@ -585,7 +627,7 @@ func handlePatchFile(ctx context.Context, commands service.SurgeonCommands, in p
 	for i, it := range in.Items {
 		ops, err := decodeFileOps(it.Patches)
 		if err != nil {
-			return errorResult(fmt.Sprintf("items[%d].patches must be an array of file patch ops: %v", i, err)), nil, nil
+			return invalidArgumentResult(fmt.Sprintf("items[%d].patches must be an array of file patch ops: %v", i, err)), nil, nil
 		}
 		patches := make([]domain.FilePatch, len(ops))
 		for j, p := range ops {
@@ -693,7 +735,7 @@ func handlePatchDecl(ctx context.Context, commands service.SurgeonCommands, in p
 	for i, it := range in.Items {
 		ops, err := decodeFunctionOps(it.Patches)
 		if err != nil {
-			return errorResult(fmt.Sprintf("items[%d].patches must be an array of decl patch ops: %v", i, err)), nil, nil
+			return invalidArgumentResult(fmt.Sprintf("items[%d].patches must be an array of decl patch ops: %v", i, err)), nil, nil
 		}
 		patches := make([]domain.FunctionPatch, len(ops))
 		for j, p := range ops {

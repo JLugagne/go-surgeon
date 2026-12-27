@@ -17,7 +17,7 @@ import (
 func buildManyBodyResults(n int) []domain.SymbolResult {
 	out := make([]domain.SymbolResult, 0, n)
 	body := strings.Repeat("  // filler line with enough bytes to matter\n", 6)
-	for i := 0; i < n; i++ {
+	for i := range n {
 		name := "Fn" + string(rune('0'+i%10))
 		out = append(out, domain.SymbolResult{
 			Name:      name,

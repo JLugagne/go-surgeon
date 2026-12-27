@@ -72,7 +72,7 @@ In-place patch actions carry their operations in a dedicated list field
         - match: "old"              # or match_regex; replace supports $1 with match_regex
           replace: "new"
 
-There is no limit on the number of actions per plan file.`,
+A plan may contain at most 15 actions.`,
 		Example: `  # Execute a plan from a file
   go-surgeon execute plan.yaml
 

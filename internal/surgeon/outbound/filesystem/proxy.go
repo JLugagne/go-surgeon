@@ -15,6 +15,18 @@ type ProxyFileSystem struct {
 	OnWrite func()
 }
 
+// Root delegates to the active filesystem when it exposes a captured
+// worktree root.
+func (p *ProxyFileSystem) Root() string {
+	if p == nil || p.Active == nil {
+		return ""
+	}
+	if rp, ok := p.Active.(interface{ Root() string }); ok {
+		return rp.Root()
+	}
+	return ""
+}
+
 func (p *ProxyFileSystem) ReadFile(ctx context.Context, path string) ([]byte, error) {
 	return p.Active.ReadFile(ctx, path)
 }

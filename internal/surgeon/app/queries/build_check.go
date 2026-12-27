@@ -3,6 +3,7 @@ package queries
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -43,13 +44,17 @@ func (h *SurgeonQueriesHandler) BuildCheck(ctx context.Context, req domain.Build
 
 	var targets []string
 	var affectedPkgs []string
+	cmdDir := h.rootDir()
 	if affectedBy != "" {
-		pkgs, err := h.ComputeAffectedPackages(ctx, affectedBy, req.Tests)
+		pkgs, moduleRoot, err := h.computeAffectedPackages(ctx, affectedBy, req.Tests, "")
 		if err != nil {
 			return domain.BuildCheckResult{}, err
 		}
 		targets = pkgs
 		affectedPkgs = pkgs
+		if moduleRoot != "" {
+			cmdDir = moduleRoot
+		}
 	} else {
 		if dir == "" {
 			dir = "./..."
@@ -80,7 +85,9 @@ func (h *SurgeonQueriesHandler) BuildCheck(ctx context.Context, req domain.Build
 	args = append(args, targets...)
 
 	cmd := exec.CommandContext(runCtx, "go", args...)
+	cmd.Dir = cmdDir
 	cmd.Env = os.Environ()
+	cmd.WaitDelay = 5 * time.Second
 
 	start := time.Now()
 	var buf limitedBuffer
@@ -91,11 +98,25 @@ func (h *SurgeonQueriesHandler) BuildCheck(ctx context.Context, req domain.Build
 	runErr := cmd.Run()
 	duration := time.Since(start)
 
-	timedOut := runCtx.Err() == context.DeadlineExceeded
+	timedOut := errors.Is(runCtx.Err(), context.DeadlineExceeded)
+
+	if ctx.Err() != nil {
+		// The caller's context was canceled (or its deadline elapsed): do
+		// not disguise this as an ordinary build failure.
+		return domain.BuildCheckResult{
+			Success:    false,
+			RawOutput:  truncateRawOutput(buf.String()),
+			ExitCode:   -1,
+			DurationMs: duration.Milliseconds(),
+			TimedOut:   timedOut,
+			Truncated:  buf.truncated,
+			Packages:   affectedPkgs,
+		}, fmt.Errorf("failed to run go build: %w", ctx.Err())
+	}
 
 	exitCode := 0
 	if runErr != nil {
-		if ee, ok := runErr.(*exec.ExitError); ok {
+		if ee, ok := errors.AsType[*exec.ExitError](runErr); ok {
 			exitCode = ee.ExitCode()
 		} else if !timedOut {
 			// Exec failure that wasn't an ExitError (e.g. `go` missing);
@@ -107,6 +128,7 @@ func (h *SurgeonQueriesHandler) BuildCheck(ctx context.Context, req domain.Build
 				DurationMs: duration.Milliseconds(),
 				TimedOut:   false,
 				Truncated:  buf.truncated,
+				Packages:   affectedPkgs,
 			}, fmt.Errorf("failed to run go build: %w", runErr)
 		} else {
 			exitCode = -1
@@ -230,6 +252,9 @@ type limitedBuffer struct {
 }
 
 func (b *limitedBuffer) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
 	if b.limit <= 0 || len(b.buf) >= b.limit {
 		b.truncated = true
 		return len(p), nil
@@ -253,45 +278,75 @@ func (b *limitedBuffer) String() string {
 	return string(b.buf)
 }
 
+func (b *limitedBuffer) Bytes() []byte {
+	return b.buf
+}
+
 // ComputeAffectedPackages resolves the owning package of filePath and walks
 // the module's reverse-dependency graph to find every package whose (transitive)
 // imports include the owner. The returned slice is the owner plus its rdeps,
 // suitable for passing as positional args to `go build` or `go test`.
 //
 // The function loads the whole module once via the shared loader cache (keyed
-// on absolute module root + tests), builds a forward-import map, then inverts
-// it into a reverse-dep map and does a BFS from the owning package. Only
-// packages that belong to the same module as the owner are considered.
-func (h *SurgeonQueriesHandler) ComputeAffectedPackages(ctx context.Context, filePath string, tests bool) ([]string, error) {
-	if filePath == "" {
-		return nil, fmt.Errorf("affected_by is empty")
+// on absolute module root + tests + tags), builds a reverse adjacency list
+// once, then BFSes from the owning package. Only packages that belong to the
+// same module as the owner are considered. An optional build tags string may
+// be supplied to match the build configuration of the target.
+func (h *SurgeonQueriesHandler) ComputeAffectedPackages(ctx context.Context, filePath string, tests bool, tags ...string) ([]string, error) {
+	tag := ""
+	if len(tags) > 0 {
+		tag = tags[0]
 	}
-	absFile, err := filepath.Abs(filePath)
+	pkgs, _, err := h.computeAffectedPackages(ctx, filePath, tests, tag)
+	return pkgs, err
+}
+
+// computeAffectedPackages is the internal form of ComputeAffectedPackages
+// that also reports the module root directory (the working directory go
+// commands must use for the returned relative package targets).
+func (h *SurgeonQueriesHandler) computeAffectedPackages(ctx context.Context, filePath string, tests bool, tags string) ([]string, string, error) {
+	if filePath == "" {
+		return nil, "", fmt.Errorf("affected_by is empty")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, "", err
+	}
+	absFile, err := filepath.Abs(h.anchorPath(filePath))
 	if err != nil {
-		return nil, fmt.Errorf("resolve affected_by %q: %w", filePath, err)
+		return nil, "", fmt.Errorf("resolve affected_by %q: %w", filePath, err)
 	}
 	st, err := os.Stat(absFile)
 	if err != nil {
-		return nil, fmt.Errorf("affected_by %q: %w", filePath, err)
+		return nil, "", fmt.Errorf("affected_by %q: %w", filePath, err)
 	}
 	if st.IsDir() {
-		return nil, fmt.Errorf("affected_by %q must be a file, not a directory", filePath)
+		return nil, "", fmt.Errorf("affected_by %q must be a file, not a directory", filePath)
 	}
 
 	absFileDir := filepath.Dir(absFile)
-
-	// Load from the current working directory so cache keys align with the
-	// repo's module root (the typical case from MCP/CLI callers).
-	cwd, err := os.Getwd()
-	if err != nil {
-		return nil, fmt.Errorf("getwd: %w", err)
+	loadDir := findModuleRootDir(absFileDir)
+	if loadDir == "" {
+		// Preserve the error path for files outside any module: load from
+		// cwd (the historical behavior) and let the owner lookup fail with
+		// the descriptive "not inside any package" message.
+		cwd, werr := os.Getwd()
+		if werr != nil {
+			return nil, "", fmt.Errorf("getwd: %w", werr)
+		}
+		loadDir = cwd
 	}
-	loaded, err := h.loader.LoadGraph(ctx, cwd, tests)
+	loaded, err := h.loader.LoadGraphWithTags(ctx, loadDir, tests, tags)
 	if err != nil {
-		return nil, fmt.Errorf("load packages: %w", err)
+		if cerr := ctx.Err(); cerr != nil {
+			return nil, "", cerr
+		}
+		return nil, "", fmt.Errorf("load packages: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, "", err
 	}
 	if len(loaded.Pkgs) == 0 {
-		return nil, fmt.Errorf("no Go packages found under %q", cwd)
+		return nil, "", fmt.Errorf("no Go packages found under %q", loadDir)
 	}
 
 	// Identify the owning package by matching the file's directory against
@@ -306,44 +361,48 @@ func (h *SurgeonQueriesHandler) ComputeAffectedPackages(ctx context.Context, fil
 		}
 	}
 	if owner == nil {
-		return nil, fmt.Errorf("affected_by %q is not inside any package of the current module", filePath)
+		return nil, "", fmt.Errorf("affected_by %q is not inside any package of the current module", filePath)
 	}
 	if owner.Module == nil {
-		return nil, fmt.Errorf("affected_by %q has no module information", filePath)
+		return nil, "", fmt.Errorf("affected_by %q has no module information", filePath)
 	}
 	moduleRoot := owner.Module.Dir
+	if moduleRoot == "" {
+		moduleRoot = loadDir
+	}
 	modulePath := owner.Module.Path
 
-	// Build the reverse-dependency closure over packages belonging to the
-	// same module as the owner. Packages outside the module (stdlib, deps)
-	// are ignored — we only rebuild in-repo code.
+	// Build the reverse adjacency list once over packages in the same
+	// module, then BFS from the owner. Packages outside the module (stdlib,
+	// deps) are ignored — we only rebuild in-repo code.
 	inModule := make(map[string]*packages.Package)
 	for _, p := range loaded.Pkgs {
 		if p.Module != nil && p.Module.Path == modulePath {
 			inModule[p.PkgPath] = p
 		}
 	}
-
-	// Forward edges: pkg -> its direct imports (within the module).
-	// BFS reverse: from owner, walk pkgs that import something already in the
-	// affected set. Keep iterating until no new pkg is added.
-	affected := map[string]struct{}{owner.PkgPath: {}}
-	for {
-		added := false
-		for path, p := range inModule {
-			if _, ok := affected[path]; ok {
-				continue
-			}
-			for imp := range p.Imports {
-				if _, hit := affected[imp]; hit {
-					affected[path] = struct{}{}
-					added = true
-					break
-				}
+	rdeps := make(map[string][]string)
+	for path, p := range inModule {
+		for imp := range p.Imports {
+			if _, ok := inModule[imp]; ok {
+				rdeps[imp] = append(rdeps[imp], path)
 			}
 		}
-		if !added {
-			break
+	}
+	affected := map[string]struct{}{owner.PkgPath: {}}
+	queue := []string{owner.PkgPath}
+	for len(queue) > 0 {
+		if err := ctx.Err(); err != nil {
+			return nil, "", err
+		}
+		current := queue[0]
+		queue = queue[1:]
+		for _, dependent := range rdeps[current] {
+			if _, ok := affected[dependent]; ok {
+				continue
+			}
+			affected[dependent] = struct{}{}
+			queue = append(queue, dependent)
 		}
 	}
 
@@ -363,7 +422,7 @@ func (h *SurgeonQueriesHandler) ComputeAffectedPackages(ctx context.Context, fil
 		out = append(out, "./"+filepath.ToSlash(rel))
 	}
 	sort.Strings(out)
-	return out, nil
+	return out, moduleRoot, nil
 }
 
 // pkgContainsFile reports whether absFile is one of the package's Go files,

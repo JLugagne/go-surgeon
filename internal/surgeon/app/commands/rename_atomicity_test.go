@@ -9,8 +9,8 @@ import (
 	"testing"
 
 	"github.com/JLugagne/go-surgeon/internal/surgeon/app/commands"
-	repofs "github.com/JLugagne/go-surgeon/internal/surgeon/domain/repositories/filesystem"
 	"github.com/JLugagne/go-surgeon/internal/surgeon/domain"
+	repofs "github.com/JLugagne/go-surgeon/internal/surgeon/domain/repositories/filesystem"
 	"github.com/JLugagne/go-surgeon/internal/surgeon/outbound/filesystem"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"

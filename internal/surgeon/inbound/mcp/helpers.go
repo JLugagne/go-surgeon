@@ -43,14 +43,11 @@ func runPreview(ctx context.Context, commands service.SurgeonCommands, fn func(s
 	return "", nil, fn(commands)
 }
 
-func errorResult(msg string) *mcp.CallToolResult {
-	return &mcp.CallToolResult{
-		Content: []mcp.Content{
-			&mcp.TextContent{Text: msg},
-		},
-		StructuredContent: errorOutput{Code: "ERROR", Message: msg},
-		IsError:           true,
-	}
+// invalidArgumentResult produces a structured INVALID_ARGUMENT error for
+// handler-level request validation failures (missing/empty fields, invalid
+// enum values, wrong file extensions, mutually exclusive options).
+func invalidArgumentResult(msg string) *mcp.CallToolResult {
+	return errorResultWithCode(msg, &domain.Error{Code: "INVALID_ARGUMENT", Message: msg})
 }
 
 // formatGraph renders packages the same way the CLI graph command does.
@@ -120,7 +117,7 @@ func formatGraph(packages []domain.GraphPackage, opts domain.GraphOptions) strin
 			sb.WriteString(file.Path)
 			sb.WriteByte('\n')
 			for _, sym := range file.Symbols {
-				for _, line := range strings.Split(sym, "\n") {
+				for line := range strings.SplitSeq(sym, "\n") {
 					sb.WriteString("  ")
 					sb.WriteString(line)
 					sb.WriteByte('\n')
@@ -219,6 +216,10 @@ func formatSymbolResults(results []domain.SymbolResult, showBody bool, queryStr 
 		return sb.String()
 	}
 
+	if len(results) == 0 {
+		return fmt.Sprintf("No matches found for '%s'.\n", queryStr)
+	}
+
 	res := results[0]
 	fmt.Fprintf(&sb, "Symbol: %s\n", res.Name)
 	if res.Receiver != "" {
@@ -239,14 +240,14 @@ func formatSymbolResults(results []domain.SymbolResult, showBody bool, queryStr 
 				fmt.Fprintf(&sb, "  %s\n", imp)
 			}
 		}
-		if len(res.FileOutline) > 0 {
-			sb.WriteString("File outline:\n")
-			for _, e := range res.FileOutline {
-				if e.Receiver != "" {
-					fmt.Fprintf(&sb, "  L%d-%d (%s) %s.%s: %s\n", e.LineStart, e.LineEnd, e.Kind, e.Receiver, e.Name, e.Signature)
-				} else {
-					fmt.Fprintf(&sb, "  L%d-%d (%s) %s: %s\n", e.LineStart, e.LineEnd, e.Kind, e.Name, e.Signature)
-				}
+	}
+	if len(res.FileOutline) > 0 {
+		sb.WriteString("File outline:\n")
+		for _, e := range res.FileOutline {
+			if e.Receiver != "" {
+				fmt.Fprintf(&sb, "  L%d-%d (%s) %s.%s: %s\n", e.LineStart, e.LineEnd, e.Kind, e.Receiver, e.Name, e.Signature)
+			} else {
+				fmt.Fprintf(&sb, "  L%d-%d (%s) %s: %s\n", e.LineStart, e.LineEnd, e.Kind, e.Name, e.Signature)
 			}
 		}
 	}
@@ -263,7 +264,7 @@ func formatSymbolResults(results []domain.SymbolResult, showBody bool, queryStr 
 
 func validateGoFile(file string) *mcp.CallToolResult {
 	if !strings.HasSuffix(file, ".go") {
-		return errorResult(fmt.Sprintf("rejected: file %q is not a Go file (.go extension required)", file))
+		return invalidArgumentResult(fmt.Sprintf("rejected: file %q is not a Go file (.go extension required)", file))
 	}
 	return nil
 }
@@ -550,9 +551,9 @@ func formatTestRunResult(r domain.TestRunResult) string {
 // string-matching Message. Code values come from domain.Error constants
 // (e.g. CONFLICT, PATCH_FAILED, NOT_FOUND, INVALID_ARGUMENT,
 // PATCH_PRODUCES_INVALID_GO, NODE_NOT_FOUND, FILE_NOT_FOUND). When the
-// underlying error is not a *domain.Error, Code is "UNKNOWN"; when the
-// error did not originate from a handler path (plain errorResult calls),
-// Code is the generic "ERROR".
+// underlying error is not a *domain.Error, Code is "UNKNOWN"; handler-level
+// request validation uses invalidArgumentResult (INVALID_ARGUMENT), while
+// plain errorResult calls keep the generic "ERROR".
 type errorOutput struct {
 	Code    string `json:"code"`
 	Message string `json:"message"`
@@ -565,8 +566,7 @@ type errorOutput struct {
 // human-readable view is unchanged.
 func errorResultWithCode(msg string, err error) *mcp.CallToolResult {
 	out := errorOutput{Code: "UNKNOWN", Message: msg}
-	var de *domain.Error
-	if errors.As(err, &de) {
+	if de, ok := errors.AsType[*domain.Error](err); ok {
 		out.Code = de.Code
 	}
 	return &mcp.CallToolResult{

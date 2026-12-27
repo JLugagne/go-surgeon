@@ -65,6 +65,10 @@ func (h *ExecutePlanHandler) PatchDecl(ctx context.Context, req domain.PatchDecl
 	var replaceChecks []replaceValidation
 
 	for i, p := range req.Patches {
+		if p.Occurrence < -1 {
+			errs = append(errs, fmt.Sprintf("patch #%d (%s): occurrence %d is invalid (use 0 for unique, 1..N for a specific match, or -1 for all matches)", i+1, p.Op, p.Occurrence))
+			continue
+		}
 		lineMode := p.AtLine > 0 || p.FromLine > 0 || p.ToLine > 0
 		if lineMode && (p.Match != "" || p.MatchRegex != "") {
 			errs = append(errs, fmt.Sprintf("patch #%d (%s): line-based targets (at_line/from_line/to_line) are mutually exclusive with match/match_regex", i+1, p.Op))
@@ -95,7 +99,11 @@ func (h *ExecutePlanHandler) PatchDecl(ctx context.Context, req domain.PatchDecl
 				errs = append(errs, fmt.Sprintf("patch #%d (%s): line range %d-%d out of %s value (value lines %d-%d)", i+1, p.Op, fromL, toL, req.Identifier, bodyStartLine, bodyStartLine+strings.Count(origBody, "\n")))
 				continue
 			}
-			ls, le, lrepl := buildLineModeEdit(p, origBody, start, end)
+			ls, le, lrepl, lineErr := buildLineModeEdit(p, origBody, start, end)
+			if lineErr != nil {
+				errs = append(errs, fmt.Sprintf("patch #%d: %v", i+1, lineErr))
+				continue
+			}
 			edits = append(edits, resolvedEdit{start: ls, end: le, replacement: lrepl, patch: i + 1})
 			if p.Op == domain.PatchOpReplace {
 				replaceChecks = append(replaceChecks, replaceValidation{Index: i + 1, Replacement: lrepl})

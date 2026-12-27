@@ -3,6 +3,7 @@ package filesystem
 import (
 	"bytes"
 	"go/ast"
+	"go/build"
 	"go/format"
 	"go/parser"
 	"go/token"
@@ -12,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"golang.org/x/tools/go/ast/astutil"
 )
@@ -25,9 +27,24 @@ type moduleIndex struct {
 	exports map[string]map[string]bool // import path -> exported decl names
 }
 
+const maxModuleIndexRoots = 2
+
+type moduleIndexCacheEntry struct {
+	idx      *moduleIndex
+	lastUsed time.Time
+}
+
+type moduleIndexBuild struct {
+	done chan struct{}
+	idx  *moduleIndex
+	gen  uint64
+}
+
 var (
-	moduleIndexMu    sync.Mutex
-	moduleIndexCache = map[string]*moduleIndex{}
+	moduleIndexMu       sync.Mutex
+	moduleIndexCache    = map[string]*moduleIndexCacheEntry{}
+	moduleIndexInflight = map[string]*moduleIndexBuild{}
+	moduleIndexGen      uint64
 )
 
 // findModuleRoot walks up from the file's directory until it finds a
@@ -50,7 +67,7 @@ func findModuleRoot(filePath string) (root, modPath string) {
 }
 
 func parseModulePath(data []byte) string {
-	for _, line := range strings.Split(string(data), "\n") {
+	for line := range strings.SplitSeq(string(data), "\n") {
 		line = strings.TrimSpace(line)
 		if !strings.HasPrefix(line, "module ") {
 			continue
@@ -64,28 +81,62 @@ func parseModulePath(data []byte) string {
 }
 
 // localModuleIndex returns the cached package index for the module that
-// contains root, building it on first use.
+// contains root, building it on first use. Concurrent callers for the same
+// root share a single build, and the cache is bounded to a couple of roots.
 func localModuleIndex(root string) *moduleIndex {
+	now := time.Now()
 	moduleIndexMu.Lock()
-	if idx, ok := moduleIndexCache[root]; ok {
+	if entry, ok := moduleIndexCache[root]; ok {
+		entry.lastUsed = now
+		idx := entry.idx
 		moduleIndexMu.Unlock()
 		return idx
 	}
+	gen := moduleIndexGen
+	if build, ok := moduleIndexInflight[root]; ok && build.gen == gen {
+		moduleIndexMu.Unlock()
+		<-build.done
+		return build.idx
+	}
+	build := &moduleIndexBuild{done: make(chan struct{}), gen: gen}
+	moduleIndexInflight[root] = build
 	moduleIndexMu.Unlock()
 
 	idx := buildModuleIndex(root)
 
 	moduleIndexMu.Lock()
-	moduleIndexCache[root] = idx
+	if current, ok := moduleIndexInflight[root]; ok && current == build {
+		delete(moduleIndexInflight, root)
+	}
+	if moduleIndexGen == gen {
+		moduleIndexCache[root] = &moduleIndexCacheEntry{idx: idx, lastUsed: time.Now()}
+		for len(moduleIndexCache) > maxModuleIndexRoots {
+			var oldestRoot string
+			var oldest time.Time
+			for r, e := range moduleIndexCache {
+				if oldestRoot == "" || e.lastUsed.Before(oldest) {
+					oldestRoot, oldest = r, e.lastUsed
+				}
+			}
+			if oldestRoot == "" {
+				break
+			}
+			delete(moduleIndexCache, oldestRoot)
+		}
+	}
+	build.idx = idx
+	close(build.done)
 	moduleIndexMu.Unlock()
 	return idx
 }
 
-// invalidateModuleIndex drops cached package indexes so a newly created
-// package becomes resolvable on the next write.
+// invalidateModuleIndex drops cached package indexes and advances the
+// generation so a build already in flight cannot repopulate stale data.
 func invalidateModuleIndex() {
 	moduleIndexMu.Lock()
-	moduleIndexCache = map[string]*moduleIndex{}
+	moduleIndexGen++
+	moduleIndexCache = map[string]*moduleIndexCacheEntry{}
+	moduleIndexInflight = map[string]*moduleIndexBuild{}
 	moduleIndexMu.Unlock()
 }
 
@@ -123,6 +174,11 @@ func buildModuleIndex(root string) *moduleIndex {
 			return nil
 		}
 		if !strings.HasSuffix(d.Name(), ".go") || strings.HasSuffix(d.Name(), "_test.go") {
+			return nil
+		}
+		// Skip files excluded by build constraints (for example the
+		// conventional `//go:build ignore` scratch files).
+		if match, merr := build.Default.MatchFile(filepath.Dir(p), d.Name()); merr != nil || !match {
 			return nil
 		}
 		dir := filepath.Dir(p)
@@ -211,10 +267,11 @@ func packageSymbols(path string) (string, map[string]bool, error) {
 	return f.Name.Name, exports, nil
 }
 
-// collectUnresolvedQualifiers returns package-qualified identifiers
+// collectUnresolvedQualifiersWithExtra returns package-qualified identifiers
 // (e.g. store in store.Get) that have no matching import and are not
-// locally declared names.
-func collectUnresolvedQualifiers(f *ast.File) map[string]bool {
+// locally declared names. extraDeclared supplies package-level names
+// declared in sibling files of the same package.
+func collectUnresolvedQualifiersWithExtra(f *ast.File, extraDeclared map[string]bool) map[string]bool {
 	imported := make(map[string]bool)
 	for _, imp := range f.Imports {
 		name := ""
@@ -228,7 +285,10 @@ func collectUnresolvedQualifiers(f *ast.File) map[string]bool {
 		imported[name] = true
 	}
 
-	declared := make(map[string]bool)
+	declared := make(map[string]bool, len(extraDeclared))
+	for name := range extraDeclared {
+		declared[name] = true
+	}
 	ast.Inspect(f, func(n ast.Node) bool {
 		switch v := n.(type) {
 		case *ast.AssignStmt:
@@ -285,6 +345,72 @@ func collectUnresolvedQualifiers(f *ast.File) map[string]bool {
 	return unresolved
 }
 
+// packageLevelDeclaredNames collects top-level declaration names from the
+// other Go files in path's package directory. It prevents a package-level
+// var/type/const/func declared in a sibling file from being mistaken for an
+// unresolved package qualifier.
+func packageLevelDeclaredNames(path string, current *ast.File) map[string]bool {
+	names := make(map[string]bool)
+	if path == "" || current == nil || current.Name == nil {
+		return names
+	}
+	dir := filepath.Dir(path)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return names
+	}
+	absCurrent, _ := filepath.Abs(path)
+	isTest := strings.HasSuffix(path, "_test.go")
+	pkgName := current.Name.Name
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if !strings.HasSuffix(name, ".go") {
+			continue
+		}
+		if strings.HasSuffix(name, "_test.go") && !isTest {
+			continue
+		}
+		sibling := filepath.Join(dir, name)
+		if absSibling, err := filepath.Abs(sibling); err == nil && absSibling == absCurrent {
+			continue
+		}
+		if match, merr := build.Default.MatchFile(dir, name); merr != nil || !match {
+			continue
+		}
+		f, perr := parser.ParseFile(token.NewFileSet(), sibling, nil, parser.SkipObjectResolution)
+		if perr != nil || f.Name == nil || f.Name.Name != pkgName {
+			continue
+		}
+		for _, decl := range f.Decls {
+			switch d := decl.(type) {
+			case *ast.FuncDecl:
+				if d.Recv == nil && d.Name != nil {
+					names[d.Name.Name] = true
+				}
+			case *ast.GenDecl:
+				for _, spec := range d.Specs {
+					switch s := spec.(type) {
+					case *ast.TypeSpec:
+						if s.Name != nil {
+							names[s.Name.Name] = true
+						}
+					case *ast.ValueSpec:
+						for _, n := range s.Names {
+							if n != nil {
+								names[n.Name] = true
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	return names
+}
+
 // selectorNames returns the set of selector identifiers used on qualifier.
 func selectorNames(f *ast.File, qualifier string) map[string]bool {
 	names := map[string]bool{}
@@ -320,7 +446,7 @@ func resolveLocalImports(path string, content []byte) ([]byte, []string) {
 	if err != nil {
 		return content, nil
 	}
-	unresolved := collectUnresolvedQualifiers(f)
+	unresolved := collectUnresolvedQualifiersWithExtra(f, packageLevelDeclaredNames(path, f))
 	if len(unresolved) == 0 {
 		return content, nil
 	}

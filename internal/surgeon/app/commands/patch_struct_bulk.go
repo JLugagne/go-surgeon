@@ -50,7 +50,7 @@ func (h *ExecutePlanHandler) PatchStructBulk(ctx context.Context, req domain.Pat
 		}
 	}
 
-	previewH, overlay := h.previewHandler()
+	previewH, overlay := h.transactionHandler()
 	items := make([]domain.PatchStructResult, len(req.Items))
 	for i, it := range req.Items {
 		// Force Preview=false so the write lands in the overlay buffer and
@@ -120,8 +120,7 @@ func domainErrorCode(err error) string {
 	if err == nil {
 		return ""
 	}
-	var de *domain.Error
-	if errors.As(err, &de) {
+	if de, ok := errors.AsType[*domain.Error](err); ok {
 		return de.Code
 	}
 	return "PATCH_FAILED"

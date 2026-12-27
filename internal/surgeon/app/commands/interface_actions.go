@@ -23,27 +23,34 @@ func (h *ExecutePlanHandler) AddInterface(ctx context.Context, req domain.Interf
 		previewH, _ := h.previewHandler()
 		return previewH.AddInterface(ctx, child)
 	}
+	// Stage the interface update and optional mock generation in an isolated
+	// overlay; commit both together only after both succeed.
+	tx, overlay := h.transactionHandler()
 	action := domain.Action{
 		Action:   domain.ActionTypeAddStruct,
 		FilePath: req.FilePath,
 		Content:  req.Content,
 	}
-	_, addedImports, err := h.executeAction(ctx, action, false)
-	if err != nil {
+	if _, _, err := tx.executeAction(ctx, action, false); err != nil {
 		return "", nil, err
 	}
 
 	ifaceName := extractTypeName(req.Content)
+	msg := fmt.Sprintf("Added %s to %s", ifaceName, filepath.Base(req.FilePath))
 
 	if req.MockFile != "" && req.MockName != "" {
-		mockResult, err := h.MockFromSource(ctx, req.Content, req.MockName, req.MockFile, req.FilePath)
+		mockResult, err := tx.MockFromSource(ctx, req.Content, req.MockName, req.MockFile, req.FilePath)
 		if err != nil {
 			return "", nil, fmt.Errorf("failed to generate mock: %w", err)
 		}
-		return fmt.Sprintf("Added %s to %s, %s", ifaceName, filepath.Base(req.FilePath), mockResult), addedImports, nil
+		msg = fmt.Sprintf("Added %s to %s, %s", ifaceName, filepath.Base(req.FilePath), mockResult)
 	}
 
-	return fmt.Sprintf("Added %s to %s", ifaceName, filepath.Base(req.FilePath)), addedImports, nil
+	planRes, err := h.commitOverlay(ctx, overlay, domain.PlanResult{})
+	if err != nil {
+		return "", nil, err
+	}
+	return msg, planRes.AddedImports, nil
 }
 
 // UpdateInterface replaces an existing interface type declaration and regenerates its mock.
@@ -75,6 +82,7 @@ func (h *ExecutePlanHandler) UpdateInterface(ctx context.Context, req domain.Int
 		req.Content = string(src[offsets.NodeStart:offsets.End])
 	}
 
+	tx, overlay := h.transactionHandler()
 	action := domain.Action{
 		Action:     domain.ActionTypeUpdateStruct,
 		FilePath:   req.FilePath,
@@ -83,7 +91,7 @@ func (h *ExecutePlanHandler) UpdateInterface(ctx context.Context, req domain.Int
 		Doc:        req.Doc,
 		StripDoc:   req.StripDoc,
 	}
-	warnings, addedImports, err := h.executeAction(ctx, action, false)
+	warnings, _, err := tx.executeAction(ctx, action, false)
 	if err != nil {
 		return "", nil, err
 	}
@@ -108,7 +116,7 @@ func (h *ExecutePlanHandler) UpdateInterface(ctx context.Context, req domain.Int
 	}
 
 	if req.MockFile != "" && req.MockName != "" {
-		mockResult, err := h.MockFromSource(ctx, req.Content, req.MockName, req.MockFile, req.FilePath)
+		mockResult, err := tx.MockFromSource(ctx, req.Content, req.MockName, req.MockFile, req.FilePath)
 		if err != nil {
 			return "", nil, fmt.Errorf("failed to regenerate mock: %w", err)
 		}
@@ -119,7 +127,11 @@ func (h *ExecutePlanHandler) UpdateInterface(ctx context.Context, req domain.Int
 		msg += fmt.Sprintf("\nWARNING (update-interface): %s", w)
 	}
 
-	return msg, addedImports, nil
+	planRes, err := h.commitOverlay(ctx, overlay, domain.PlanResult{})
+	if err != nil {
+		return "", nil, err
+	}
+	return msg, planRes.AddedImports, nil
 }
 
 // DeleteInterface removes an interface type declaration from a file. The mock is NOT auto-deleted unless req.DeleteMock is true.
@@ -131,39 +143,43 @@ func (h *ExecutePlanHandler) UpdateInterface(ctx context.Context, req domain.Int
 func (h *ExecutePlanHandler) DeleteInterface(ctx context.Context, req domain.InterfaceActionRequest) (string, []string, error) {
 	ctx, unlock := h.lockFiles(ctx, req.FilePath, req.MockFile)
 	defer unlock()
+	if req.DeleteMock && (req.MockFile == "" || req.MockName == "") {
+		return "", nil, &domain.Error{
+			Code:    "INVALID_ARGUMENT",
+			Message: "delete_mock requires both mock_file and mock_name",
+		}
+	}
 	if req.Preview {
 		child := req
 		child.Preview = false
 		previewH, _ := h.previewHandler()
 		return previewH.DeleteInterface(ctx, child)
 	}
+	tx, overlay := h.transactionHandler()
 	action := domain.Action{
 		Action:     domain.ActionTypeDeleteStruct,
 		FilePath:   req.FilePath,
 		Identifier: req.Identifier,
 	}
-	if _, _, err := h.executeAction(ctx, action, false); err != nil {
+	if _, _, err := tx.executeAction(ctx, action, false); err != nil {
 		return "", nil, err
 	}
 
 	msg := fmt.Sprintf("SUCCESS: Deleted %s from %s", req.Identifier, filepath.Base(req.FilePath))
 
 	if req.DeleteMock {
-		if req.MockFile == "" || req.MockName == "" {
-			return "", nil, &domain.Error{
-				Code:    "INVALID_ARGUMENT",
-				Message: "delete_mock requires both mock_file and mock_name",
-			}
-		}
-		mockMsg, err := h.deleteMock(ctx, req.MockFile, req.MockName)
+		mockMsg, err := tx.deleteMock(ctx, req.MockFile, req.MockName)
 		if err != nil {
-			// Interface was already deleted; report the partial success plus the mock error.
-			return "", nil, fmt.Errorf("%s, but mock deletion failed: %w", msg, err)
+			return "", nil, fmt.Errorf("failed to delete mock: %w", err)
 		}
 		msg += ", " + mockMsg
 	}
 
-	return msg, nil, nil
+	planRes, err := h.commitOverlay(ctx, overlay, domain.PlanResult{})
+	if err != nil {
+		return "", nil, err
+	}
+	return msg, planRes.AddedImports, nil
 }
 
 // extractTypeName extracts the type name from a Go type declaration source string.
@@ -171,7 +187,7 @@ func (h *ExecutePlanHandler) DeleteInterface(ctx context.Context, req domain.Int
 func extractTypeName(src string) string {
 	wrapped := "package p\n\n" + src
 	// Simple string parsing: find "type <Name> "
-	for _, line := range strings.Split(wrapped, "\n") {
+	for line := range strings.SplitSeq(wrapped, "\n") {
 		line = strings.TrimSpace(line)
 		if strings.HasPrefix(line, "type ") {
 			parts := strings.Fields(line)
