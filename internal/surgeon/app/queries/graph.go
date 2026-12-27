@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"go/ast"
 	"go/token"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -106,7 +107,7 @@ func (h *SurgeonQueriesHandler) Graph(ctx context.Context, opts domain.GraphOpti
 		}
 	}
 	if !symbols || recursive {
-		err := filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
+		err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
 			if cerr := ctx.Err(); cerr != nil {
 				return cerr
 			}
@@ -115,16 +116,16 @@ func (h *SurgeonQueriesHandler) Graph(ctx context.Context, opts domain.GraphOpti
 					return err
 				}
 				// Skip an unreadable file or directory instead of aborting the
-				// whole walk. Returning SkipDir on a directory (Walk already
+				// whole walk. Returning SkipDir on a directory (WalkDir already
 				// won't descend into one it couldn't read) lets the overview
 				// still report every sibling package.
-				if info != nil && info.IsDir() {
+				if d != nil && d.IsDir() {
 					return filepath.SkipDir
 				}
 				return nil
 			}
-			if info.IsDir() {
-				name := info.Name()
+			if d.IsDir() {
+				name := d.Name()
 				if name == "vendor" || (strings.HasPrefix(name, ".") && path != dir) {
 					return filepath.SkipDir
 				}
@@ -139,7 +140,7 @@ func (h *SurgeonQueriesHandler) Graph(ctx context.Context, opts domain.GraphOpti
 			if !strings.HasSuffix(path, ".go") {
 				return nil
 			}
-			if isTestFile(info.Name()) && !tests {
+			if isTestFile(d.Name()) && !tests {
 				return nil
 			}
 

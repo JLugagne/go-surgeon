@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"go/parser"
 	"go/token"
+	"strconv"
 	"strings"
 
 	"github.com/JLugagne/go-surgeon/internal/surgeon/domain"
@@ -31,8 +32,8 @@ func (h *SurgeonQueriesHandler) ReadFile(ctx context.Context, req domain.ReadFil
 		return domain.ReadFileResult{}, &domain.Error{Code: "READ_ERROR", Message: fmt.Sprintf("cannot read %s: %v", req.FilePath, err), Err: err}
 	}
 
-	lines := splitFileLines(string(src))
-	total := len(lines)
+	text := string(src)
+	total := countSourceLines(text)
 
 	from := req.FromLine
 	if from <= 0 {
@@ -59,43 +60,60 @@ func (h *SurgeonQueriesHandler) ReadFile(ctx context.Context, req domain.ReadFil
 		maxBytes = 256 * 1024
 	}
 
-	var b strings.Builder
+	// Stream lines through strings.SplitSeq instead of materializing a
+	// []string of the whole file: large files often only need a narrow
+	// from/to window.
+	var buf []byte
 	lastReturned := from - 1
-	for n := from; n <= to; n++ {
-		line := fmt.Sprintf("%d: %s\n", n, lines[n-1])
-		if b.Len()+len(line) > maxBytes {
+	lineNo := 0
+	for line := range strings.SplitSeq(text, "\n") {
+		lineNo++
+		if lineNo < from {
+			continue
+		}
+		if lineNo > to {
+			break
+		}
+		prefix := strconv.Itoa(lineNo) + ": "
+		if len(buf)+len(prefix)+len(line)+1 > maxBytes {
 			res.Truncated = true
 			break
 		}
-		b.WriteString(line)
-		lastReturned = n
+		buf = append(buf, prefix...)
+		buf = append(buf, line...)
+		buf = append(buf, '\n')
+		lastReturned = lineNo
 	}
 	res.LineEnd = lastReturned
-	res.Content = strings.TrimSuffix(b.String(), "\n")
+	res.Content = strings.TrimSuffix(string(buf), "\n")
 	if res.Truncated {
 		res.Notice = fmt.Sprintf("output truncated at %d bytes; returned lines %d-%d of %d — re-run with from/to to read the rest", maxBytes, res.LineStart, res.LineEnd, total)
 	}
 
-	if f, perr := parser.ParseFile(token.NewFileSet(), req.FilePath, src, parser.PackageClauseOnly); perr == nil && f.Name != nil {
-		res.Package = f.Name.Name
-	}
+	// One parse yields both the package clause and imports; fall back to
+	// PackageClauseOnly only when the imports section is malformed.
 	if f, perr := parser.ParseFile(token.NewFileSet(), req.FilePath, src, parser.ImportsOnly); perr == nil {
+		if f.Name != nil {
+			res.Package = f.Name.Name
+		}
 		for _, imp := range f.Imports {
 			res.Imports = append(res.Imports, strings.Trim(imp.Path.Value, `"`))
 		}
+	} else if f, perr := parser.ParseFile(token.NewFileSet(), req.FilePath, src, parser.PackageClauseOnly); perr == nil && f.Name != nil {
+		res.Package = f.Name.Name
 	}
 	return res, nil
 }
 
-// splitFileLines splits src into lines without counting a single trailing
-// newline as an extra empty line, so numbering matches symbol body=true.
-func splitFileLines(src string) []string {
+// countSourceLines counts lines without treating a single trailing newline
+// as an extra empty line, matching symbol body=true numbering.
+func countSourceLines(src string) int {
 	if src == "" {
-		return nil
+		return 0
 	}
-	lines := strings.Split(src, "\n")
-	if len(lines) > 0 && lines[len(lines)-1] == "" {
-		lines = lines[:len(lines)-1]
+	n := strings.Count(src, "\n")
+	if strings.HasSuffix(src, "\n") {
+		return n
 	}
-	return lines
+	return n + 1
 }

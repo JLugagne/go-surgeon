@@ -1,7 +1,6 @@
 package queries
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -29,12 +28,13 @@ import (
 //   - tags are restricted to [a-z_][a-z0-9_,.]* to prevent injecting extra
 //     go-test flags through the build-tags argument.
 //   - timeout is clamped to [1, 600] seconds.
-//   - captured stdout/stderr is capped at 2 MiB and raw output at 128 KiB.
+//   - stdout is parsed as a stream (never fully buffered); raw output is
+//     capped at 128 KiB per stream, and per-test output lines are capped
+//     while parsing.
 
 const (
 	testRunDefaultTimeoutSeconds = 120
 	testRunMaxTimeoutSeconds     = 600
-	testRunMaxCaptureBytes       = 2 * 1024 * 1024
 	testRunMaxOutputBytes        = 128 * 1024
 	testRunMaxOutputLinesPerTest = 50
 )
@@ -146,19 +146,24 @@ func (h *SurgeonQueriesHandler) TestRun(ctx context.Context, req domain.TestRunR
 	cmd := exec.CommandContext(runCtx, "go", args...)
 	cmd.Dir = cmdDir
 	cmd.WaitDelay = 5 * time.Second
-	var stdout, stderr limitedBuffer
-	stdout.limit = testRunMaxCaptureBytes
-	stderr.limit = testRunMaxCaptureBytes
-	cmd.Stdout = &stdout
+	// Parsing happens directly in the stdout writer so a huge test log
+	// never accumulates in a []byte buffer; we keep only the first
+	// testRunMaxOutputBytes+1 bytes for the bounded raw-output snippet so
+	// boundedRawOutput can still detect and mark truncation.
+	var stdoutRaw, stderr limitedBuffer
+	stdoutRaw.limit = testRunMaxOutputBytes + 1
+	stderr.limit = testRunMaxOutputBytes + 1
+	parser := newTestRunParser()
+	cmd.Stdout = io.MultiWriter(parser, &stdoutRaw)
 	cmd.Stderr = &stderr
 	runErr := cmd.Run()
 	duration := time.Since(start)
 
-	result := parseTestRunOutput(stdout.Bytes())
+	result := parser.finish()
 	result.DurationMS = int(duration.Milliseconds())
 	result.TimedOut = errors.Is(runCtx.Err(), context.DeadlineExceeded)
 	result.Packages = affectedPkgs
-	result.RawOutput = boundedRawOutput(stdout.Bytes(), stderr.Bytes(), testRunMaxOutputBytes)
+	result.RawOutput = boundedRawOutput(stdoutRaw.Bytes(), stderr.Bytes(), testRunMaxOutputBytes)
 
 	if ctx.Err() != nil {
 		result.Success = false
@@ -261,87 +266,125 @@ func resolveTestTarget(dir string) (string, error) {
 	return "./" + cleaned, nil
 }
 
-// parseTestRunOutput consumes `go test -json` stdout line-by-line and builds
-// the per-test summary. Using bufio.Reader avoids Scanner's fixed token limit,
-// which silently stopped parsing long output lines.
-func parseTestRunOutput(stdout []byte) domain.TestRunResult {
-	type caseKey struct {
-		pkg, name string
-	}
-	cases := make(map[caseKey]*domain.TestCaseResult)
-	order := make([]caseKey, 0)
-	packageSet := make(map[string]struct{})
-	pkgFailure := make(map[string]bool)
-	testFailedPkg := make(map[string]bool)
+type testRunCaseKey struct {
+	pkg, name string
+}
 
-	reader := bufio.NewReader(bytes.NewReader(stdout))
+// testRunParser incrementally consumes `go test -json` lines. It implements
+// io.Writer so it can be plugged directly into cmd.Stdout: chunks are split
+// on newlines and parsed as they arrive, with no fixed line limit and no
+// whole-output []byte buffer retained.
+type testRunParser struct {
+	cases         map[testRunCaseKey]*domain.TestCaseResult
+	order         []testRunCaseKey
+	packageSet    map[string]struct{}
+	pkgFailure    map[string]bool
+	testFailedPkg map[string]bool
+	lineBuf       []byte
+}
+
+func newTestRunParser() *testRunParser {
+	return &testRunParser{
+		cases:         make(map[testRunCaseKey]*domain.TestCaseResult),
+		packageSet:    make(map[string]struct{}),
+		pkgFailure:    make(map[string]bool),
+		testFailedPkg: make(map[string]bool),
+	}
+}
+
+func (p *testRunParser) Write(chunk []byte) (int, error) {
+	p.lineBuf = append(p.lineBuf, chunk...)
+	start := 0
 	for {
-		line, err := reader.ReadBytes('\n')
-		line = bytes.TrimSuffix(line, []byte{'\n'})
-		line = bytes.TrimSuffix(line, []byte{'\r'})
-		if len(line) > 0 && line[0] == '{' {
-			var ev testEvent
-			if jerr := json.Unmarshal(line, &ev); jerr == nil {
-				if ev.Package != "" {
-					packageSet[ev.Package] = struct{}{}
-				}
-				if ev.Test == "" {
-					// package-level events: record per package so a failing
-					// test's package-level fail is not misreported as a
-					// separate build/run failure, and build-fail + fail for
-					// the same package count once.
-					if ev.Action == "fail" || ev.Action == "build-fail" {
-						pkgFailure[ev.Package] = true
-					}
-				} else {
-					key := caseKey{pkg: ev.Package, name: ev.Test}
-					tc, ok := cases[key]
-					if !ok {
-						tc = &domain.TestCaseResult{Package: ev.Package, Name: ev.Test}
-						cases[key] = tc
-						order = append(order, key)
-					}
-					switch ev.Action {
-					case "output":
-						out := strings.TrimRight(ev.Output, "\n")
-						if tc.FailureFile == "" {
-							if m := testFailureLineRegex.FindStringSubmatch(out); m != nil {
-								tc.FailureFile = m[1]
-								if ln, aerr := strconv.Atoi(m[2]); aerr == nil {
-									tc.FailureLine = ln
-								}
-								tc.FailureMessage = strings.TrimSpace(m[3])
-							}
-						}
-						tc.OutputLines = append(tc.OutputLines, out)
-					case "pass":
-						tc.Status = "pass"
-						tc.ElapsedMS = int(ev.Elapsed * 1000)
-					case "fail":
-						tc.Status = "fail"
-						tc.ElapsedMS = int(ev.Elapsed * 1000)
-						testFailedPkg[ev.Package] = true
-					case "skip":
-						tc.Status = "skip"
-						tc.ElapsedMS = int(ev.Elapsed * 1000)
-					}
-				}
-			}
-		}
-		if err != nil {
-			if !errors.Is(err, io.EOF) {
-				// bytes.Reader only yields io.EOF, but never report success
-				// if a future source surfaces a read error.
-				pkgFailure[""] = true
-			}
+		idx := bytes.IndexByte(p.lineBuf[start:], '\n')
+		if idx < 0 {
 			break
 		}
+		end := start + idx
+		line := bytes.TrimSuffix(p.lineBuf[start:end], []byte{'\r'})
+		p.consumeLine(line)
+		start = end + 1
 	}
+	if start == len(p.lineBuf) {
+		p.lineBuf = p.lineBuf[:0]
+	} else if start > 0 {
+		copy(p.lineBuf, p.lineBuf[start:])
+		p.lineBuf = p.lineBuf[:len(p.lineBuf)-start]
+	}
+	return len(chunk), nil
+}
 
-	tests := make([]domain.TestCaseResult, 0, len(order))
+func (p *testRunParser) consumeLine(line []byte) {
+	if len(line) == 0 || line[0] != '{' {
+		return
+	}
+	var ev testEvent
+	if err := json.Unmarshal(line, &ev); err != nil {
+		return
+	}
+	if ev.Package != "" {
+		p.packageSet[ev.Package] = struct{}{}
+	}
+	if ev.Test == "" {
+		// package-level events: record per package so a failing test's
+		// package-level fail is not misreported as a separate build/run
+		// failure, and build-fail + fail for the same package count once.
+		if ev.Action == "fail" || ev.Action == "build-fail" {
+			p.pkgFailure[ev.Package] = true
+		}
+		return
+	}
+	key := testRunCaseKey{pkg: ev.Package, name: ev.Test}
+	tc, ok := p.cases[key]
+	if !ok {
+		tc = &domain.TestCaseResult{Package: ev.Package, Name: ev.Test}
+		p.cases[key] = tc
+		p.order = append(p.order, key)
+	}
+	switch ev.Action {
+	case "output":
+		out := strings.TrimRight(ev.Output, "\n")
+		if tc.FailureFile == "" {
+			if m := testFailureLineRegex.FindStringSubmatch(out); m != nil {
+				tc.FailureFile = m[1]
+				if ln, aerr := strconv.Atoi(m[2]); aerr == nil {
+					tc.FailureLine = ln
+				}
+				tc.FailureMessage = strings.TrimSpace(m[3])
+			}
+		}
+		// Cap while parsing so a chatty test cannot accumulate unbounded
+		// lines even before we know whether it will pass or fail.
+		if len(tc.OutputLines) < testRunMaxOutputLinesPerTest {
+			tc.OutputLines = append(tc.OutputLines, out)
+		}
+	case "pass":
+		tc.Status = "pass"
+		tc.ElapsedMS = int(ev.Elapsed * 1000)
+	case "fail":
+		tc.Status = "fail"
+		tc.ElapsedMS = int(ev.Elapsed * 1000)
+		p.testFailedPkg[ev.Package] = true
+	case "skip":
+		tc.Status = "skip"
+		tc.ElapsedMS = int(ev.Elapsed * 1000)
+	}
+}
+
+// finish flushes any final unterminated line and builds the summary.
+func (p *testRunParser) finish() domain.TestRunResult {
+	if len(p.lineBuf) > 0 {
+		p.consumeLine(bytes.TrimSuffix(p.lineBuf, []byte{'\r'}))
+		p.lineBuf = nil
+	}
+	return p.buildResult()
+}
+
+func (p *testRunParser) buildResult() domain.TestRunResult {
+	tests := make([]domain.TestCaseResult, 0, len(p.order))
 	passed, failed, skipped := 0, 0, 0
-	for _, key := range order {
-		tc := cases[key]
+	for _, key := range p.order {
+		tc := p.cases[key]
 		// Tests left without a terminal action are treated as failed
 		// (the most common cause is a timeout killing the run mid-test).
 		if tc.Status == "" {
@@ -356,17 +399,14 @@ func parseTestRunOutput(stdout []byte) domain.TestRunResult {
 			tc.OutputLines = nil
 		case "fail":
 			failed++
-			testFailedPkg[tc.Package] = true
-			if len(tc.OutputLines) > testRunMaxOutputLinesPerTest {
-				tc.OutputLines = tc.OutputLines[:testRunMaxOutputLinesPerTest]
-			}
+			p.testFailedPkg[tc.Package] = true
 		}
 		tests = append(tests, *tc)
 	}
 
 	pkgFailed := 0
-	for pkg := range pkgFailure {
-		if !testFailedPkg[pkg] {
+	for pkg := range p.pkgFailure {
+		if !p.testFailedPkg[pkg] {
 			pkgFailed++
 		}
 	}
@@ -382,12 +422,12 @@ func parseTestRunOutput(stdout []byte) domain.TestRunResult {
 	}
 
 	pkgNoun := "package"
-	if len(packageSet) != 1 {
+	if len(p.packageSet) != 1 {
 		pkgNoun = "packages"
 	}
-	summary := fmt.Sprintf("%d passed, %d failed in %d %s (%.1fs)", passed, failed, len(packageSet), pkgNoun, totalSeconds)
+	summary := fmt.Sprintf("%d passed, %d failed in %d %s (%.1fs)", passed, failed, len(p.packageSet), pkgNoun, totalSeconds)
 	if skipped > 0 {
-		summary = fmt.Sprintf("%d passed, %d failed, %d skipped in %d %s (%.1fs)", passed, failed, skipped, len(packageSet), pkgNoun, totalSeconds)
+		summary = fmt.Sprintf("%d passed, %d failed, %d skipped in %d %s (%.1fs)", passed, failed, skipped, len(p.packageSet), pkgNoun, totalSeconds)
 	}
 	if pkgFailed > 0 {
 		summary += fmt.Sprintf(" — %d package(s) failed to build or run", pkgFailed)
@@ -398,6 +438,17 @@ func parseTestRunOutput(stdout []byte) domain.TestRunResult {
 		Tests:   tests,
 		Summary: summary,
 	}
+}
+
+// parseTestRunOutput consumes `go test -json` stdout line-by-line and builds
+// the per-test summary. It iterates with bytes.SplitSeq and feeds the same
+// streaming parser used by the live cmd.Stdout path.
+func parseTestRunOutput(stdout []byte) domain.TestRunResult {
+	p := newTestRunParser()
+	for line := range bytes.SplitSeq(stdout, []byte("\n")) {
+		p.consumeLine(bytes.TrimSuffix(line, []byte{'\r'}))
+	}
+	return p.finish()
 }
 
 // resolveSymbolTargets maps a list of "pkg.FuncName" (or bare "FuncName")
