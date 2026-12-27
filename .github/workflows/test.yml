@@ -10,7 +10,7 @@ jobs:
   lint:
     runs-on: ubuntu-latest
     container:
-      image: golang:1.26-alpine
+      image: golang:1.27-alpine
     steps:
       - name: Install build dependencies
         run: apk add --no-cache gcc musl-dev curl
@@ -41,7 +41,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        go-version: ["1.26"]
+        go-version: ["1.27"]
     container:
       image: golang:${{ matrix.go-version }}-alpine
     steps:
@@ -73,7 +73,7 @@ jobs:
           #   exit 1
           # fi
       - name: Upload coverage artifact
-        if: matrix.go-version == '1.26'
+        if: matrix.go-version == '1.27'
         uses: actions/upload-artifact@v7
         with:
           name: go-coverage-report
@@ -84,7 +84,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: [lint, test]
     container:
-      image: golang:1.26-alpine
+      image: golang:1.27-alpine
     steps:
       - name: Install build dependencies
         run: apk add --no-cache gcc musl-dev
