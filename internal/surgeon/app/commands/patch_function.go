@@ -553,7 +553,11 @@ func (h *ExecutePlanHandler) PatchFunction(ctx context.Context, req domain.Patch
 	}
 
 	// Reassemble the full file.
-	newSrc := make([]byte, 0, len(src)+len(newBody)-len(origBody))
+	capHint := len(src)
+	if len(newBody) > capHint {
+		capHint = len(newBody)
+	}
+	newSrc := make([]byte, 0, capHint)
 	newSrc = append(newSrc, src[:lbraceOff+1]...)
 	newSrc = append(newSrc, newBody...)
 	newSrc = append(newSrc, src[rbraceOff:]...)

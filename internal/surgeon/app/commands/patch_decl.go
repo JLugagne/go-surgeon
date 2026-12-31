@@ -289,7 +289,11 @@ func (h *ExecutePlanHandler) PatchDecl(ctx context.Context, req domain.PatchDecl
 		newBody = append(newBody[:e.start], append([]byte(e.replacement), newBody[e.end:]...)...)
 	}
 
-	newSrc := make([]byte, 0, len(src)+len(newBody)-len(origBody))
+	capHint := len(src)
+	if len(newBody) > capHint {
+		capHint = len(newBody)
+	}
+	newSrc := make([]byte, 0, capHint)
 	newSrc = append(newSrc, src[:bodyStartOff]...)
 	newSrc = append(newSrc, newBody...)
 	newSrc = append(newSrc, src[bodyEndOff:]...)
