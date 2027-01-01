@@ -3,7 +3,7 @@ module github.com/JLugagne/go-surgeon
 go 1.27.5
 
 require (
-	github.com/datapointchris/goselfupdate v0.11.9
+	github.com/datapointchris/goselfupdate v0.11.10
 	github.com/modelcontextprotocol/go-sdk v1.9.1
 	github.com/pmezard/go-difflib v1.0.0
 	github.com/spf13/cobra v1.10.2
